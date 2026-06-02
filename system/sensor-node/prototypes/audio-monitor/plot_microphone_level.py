@@ -83,7 +83,7 @@ def main() -> int:
         help="Fixed maximum Y value for the amplitude graph",
     )
     parser.add_argument("--freq-min", type=float, default=20.0, help="Fixed minimum Y value for the frequency graph")
-    parser.add_argument("--freq-max", type=float, default=8000.0, help="Fixed maximum Y value for the frequency graph")
+    parser.add_argument("--freq-max", type=float, default=20000.0, help="Fixed maximum Y value for the frequency graph")
     args = parser.parse_args()
 
     amplitude_values: collections.deque[int] = collections.deque([0], maxlen=args.samples)
