@@ -11,6 +11,7 @@ import wave
 HEADER_FORMAT = "<4sIHHI"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 HEADER_MAGIC = b"PCM1"
+DEFAULT_OUTPUT_DIR = pathlib.Path(__file__).resolve().parent / "captures"
 
 
 def recv_exact(conn: socket.socket, length: int) -> bytes:
@@ -58,7 +59,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Receive a PCM clip over TCP and save it as WAV.")
     parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
     parser.add_argument("--port", type=int, default=3333, help="TCP port to listen on")
-    parser.add_argument("--output-dir", default="captures", help="Directory for saved WAV files")
+    parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_OUTPUT_DIR),
+        help="Directory for saved WAV files",
+    )
     args = parser.parse_args()
 
     output_dir = pathlib.Path(args.output_dir).resolve()

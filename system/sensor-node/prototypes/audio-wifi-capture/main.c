@@ -19,15 +19,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
+#include "led_strip.h"
 #include "nvs_flash.h"
 
+#include "board_config.h"
+
 static const char *TAG = "audio_wifi_capture";
-
-#define LED_GPIO GPIO_NUM_2
-
-#define I2S_BCLK_GPIO GPIO_NUM_33
-#define I2S_WS_GPIO GPIO_NUM_25
-#define I2S_DATA_IN_GPIO GPIO_NUM_32
 
 #define SAMPLE_RATE_HZ 16000
 #define BITS_PER_SAMPLE 16
@@ -36,6 +33,9 @@ static const char *TAG = "audio_wifi_capture";
 #define RECORD_DURATION_SECONDS 3
 #define TOTAL_PCM_SAMPLES (SAMPLE_RATE_HZ * RECORD_DURATION_SECONDS)
 #define DMA_FRAME_COUNT 256
+#define RGB_LED_GPIO 48
+#define RGB_LED_COUNT 1
+#define RECORDING_LED_BRIGHTNESS 24
 #ifndef WIFI_SSID
 #define WIFI_SSID ""
 #endif
@@ -61,6 +61,7 @@ typedef struct __attribute__((packed)) {
 
 static EventGroupHandle_t wifi_event_group;
 static i2s_chan_handle_t rx_handle;
+static led_strip_handle_t rgb_led;
 
 static void print_status(const char *status)
 {
@@ -69,13 +70,25 @@ static void print_status(const char *status)
 
 static void set_led(int on)
 {
-    gpio_set_level(LED_GPIO, on ? 1 : 0);
+    uint8_t brightness = on ? RECORDING_LED_BRIGHTNESS : 0;
+
+    ESP_ERROR_CHECK(led_strip_set_pixel(rgb_led, 0, brightness, brightness, brightness));
+    ESP_ERROR_CHECK(led_strip_refresh(rgb_led));
 }
 
 static void init_led(void)
 {
-    gpio_reset_pin(LED_GPIO);
-    gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
+    led_strip_config_t strip_config = {
+        .strip_gpio_num = RGB_LED_GPIO,
+        .max_leds = RGB_LED_COUNT,
+    };
+    led_strip_rmt_config_t rmt_config = {
+        .resolution_hz = 10 * 1000 * 1000,
+        .flags.with_dma = false,
+    };
+
+    ESP_LOGI(TAG, "Using onboard RGB LED on GPIO %d as recording indicator", RGB_LED_GPIO);
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip_config, &rmt_config, &rgb_led));
     set_led(0);
 }
 
@@ -149,10 +162,10 @@ static void init_microphone(void)
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
-            .bclk = I2S_BCLK_GPIO,
-            .ws = I2S_WS_GPIO,
+            .bclk = sensor_node_i2s_bclk_gpio(),
+            .ws = sensor_node_i2s_ws_gpio(),
             .dout = I2S_GPIO_UNUSED,
-            .din = I2S_DATA_IN_GPIO,
+            .din = sensor_node_i2s_data_in_gpio(),
             .invert_flags = {
                 .mclk_inv = false,
                 .bclk_inv = false,

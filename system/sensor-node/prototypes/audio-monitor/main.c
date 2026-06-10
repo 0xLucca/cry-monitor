@@ -10,6 +10,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "board_config.h"
+
 static const char *TAG = "sensor_node";
 
 /*
@@ -19,10 +21,6 @@ static const char *TAG = "sensor_node";
  * - WS: word select / left-right clock
  * - DIN: serial audio data coming from the microphone into the ESP32
  */
-#define I2S_BCLK_GPIO GPIO_NUM_33
-#define I2S_WS_GPIO GPIO_NUM_25
-#define I2S_DATA_IN_GPIO GPIO_NUM_32
-
 /*
  * Audio processing configuration.
  *
@@ -87,10 +85,10 @@ static esp_err_t init_microphone(void)
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
-            .bclk = I2S_BCLK_GPIO,
-            .ws = I2S_WS_GPIO,
+            .bclk = sensor_node_i2s_bclk_gpio(),
+            .ws = sensor_node_i2s_ws_gpio(),
             .dout = I2S_GPIO_UNUSED,
-            .din = I2S_DATA_IN_GPIO,
+            .din = sensor_node_i2s_data_in_gpio(),
             .invert_flags = {
                 .mclk_inv = false,
                 .bclk_inv = false,
@@ -260,7 +258,12 @@ void app_main(void)
 
     ESP_LOGI(TAG, "Starting microphone level monitor");
     ESP_LOGI(TAG, "Sample rate: %d Hz", SAMPLE_RATE_HZ);
-    ESP_LOGI(TAG, "Wiring: BCLK=%d WS=%d SD=%d", I2S_BCLK_GPIO, I2S_WS_GPIO, I2S_DATA_IN_GPIO);
+    ESP_LOGI(
+        TAG,
+        "Wiring: BCLK=%d WS=%d SD=%d",
+        sensor_node_i2s_bclk_gpio(),
+        sensor_node_i2s_ws_gpio(),
+        sensor_node_i2s_data_in_gpio());
 
     ESP_ERROR_CHECK(init_microphone());
 

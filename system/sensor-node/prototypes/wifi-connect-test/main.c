@@ -2,7 +2,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "driver/gpio.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -13,8 +12,6 @@
 #include "nvs_flash.h"
 
 static const char *TAG = "wifi_connect_test";
-
-#define LED_GPIO GPIO_NUM_2
 #ifndef WIFI_SSID
 #define WIFI_SSID ""
 #endif
@@ -30,18 +27,6 @@ static uint32_t disconnect_count;
 static void print_status(const char *status)
 {
     printf("STATUS:%s\n", status);
-}
-
-static void set_led(int on)
-{
-    gpio_set_level(LED_GPIO, on ? 1 : 0);
-}
-
-static void init_led(void)
-{
-    gpio_reset_pin(LED_GPIO);
-    gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
-    set_led(0);
 }
 
 static const char *wifi_disconnect_reason_to_string(wifi_err_reason_t reason)
@@ -158,7 +143,6 @@ static void wifi_event_handler(
 
         disconnect_count++;
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
-        set_led(0);
         print_status("WIFI_DISCONNECTED");
         ESP_LOGW(
             TAG,
@@ -175,7 +159,6 @@ static void wifi_event_handler(
         ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
 
         xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
-        set_led(1);
         print_status("WIFI_CONNECTED");
         ESP_LOGI(TAG, "Got IP address " IPSTR, IP2STR(&event->ip_info.ip));
         log_ap_info();
@@ -219,8 +202,6 @@ void app_main(void)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     print_status("STARTING");
-
-    init_led();
 
     nvs_result = nvs_flash_init();
     if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
