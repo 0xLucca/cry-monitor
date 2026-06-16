@@ -20,9 +20,14 @@ else()
     set(SENSOR_NODE_APP "main")
 endif()
 
+file(GLOB_RECURSE common_sources
+    ${CMAKE_SOURCE_DIR}/src/modules/*.c
+)
+
 if(SENSOR_NODE_APP STREQUAL "main")
     set(app_sources
         ${CMAKE_SOURCE_DIR}/src/main.c
+        ${common_sources}
     )
 else()
     set(prototype_main
@@ -32,6 +37,7 @@ else()
     if(EXISTS ${prototype_main})
         set(app_sources
             ${prototype_main}
+            ${common_sources}
         )
     else()
         message(FATAL_ERROR "Unsupported SENSOR_NODE_APP value: ${SENSOR_NODE_APP}")
@@ -42,5 +48,6 @@ message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 
 idf_component_register(
     SRCS ${app_sources}
+    INCLUDE_DIRS "."
     REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip
 )
