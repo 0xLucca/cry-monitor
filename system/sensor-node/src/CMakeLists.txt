@@ -30,13 +30,19 @@ if(SENSOR_NODE_APP STREQUAL "main")
         ${common_sources}
     )
 else()
+    set(prototype_dir
+        ${CMAKE_SOURCE_DIR}/prototypes/${SENSOR_NODE_APP}
+    )
     set(prototype_main
-        ${CMAKE_SOURCE_DIR}/prototypes/${SENSOR_NODE_APP}/main.c
+        ${prototype_dir}/main.c
     )
 
     if(EXISTS ${prototype_main})
+        file(GLOB prototype_sources
+            ${prototype_dir}/*.c
+        )
         set(app_sources
-            ${prototype_main}
+            ${prototype_sources}
             ${common_sources}
         )
     else()
@@ -49,5 +55,5 @@ message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 idf_component_register(
     SRCS ${app_sources}
     INCLUDE_DIRS "."
-    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server
+    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server esp-dsp
 )
