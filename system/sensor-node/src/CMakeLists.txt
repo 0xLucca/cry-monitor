@@ -49,5 +49,5 @@ message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 idf_component_register(
     SRCS ${app_sources}
     INCLUDE_DIRS "."
-    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip
+    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server
 )

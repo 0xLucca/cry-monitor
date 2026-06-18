@@ -10,18 +10,16 @@
 #include <unistd.h>
 
 #include "esp_check.h"
-#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
-#include "modules/audio_capture_task/audio_capture_task.h"
+#include "modules/audio_capture/audio_capture.h"
+#include "modules/pcm_ring_buffer/pcm_ring_buffer.h"
 #include "modules/rgb_led/rgb_led.h"
+#include "modules/wifi_provisioning/wifi_provisioning.h"
 
 static const char *TAG = "sensor_node";
 
@@ -36,20 +34,12 @@ static const char *TAG = "sensor_node";
 #define RGB_LED_GPIO 48
 #define RGB_LED_COUNT 1
 #define RECORDING_LED_BRIGHTNESS 24
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD ""
-#endif
 #ifndef SERVER_HOST
 #define SERVER_HOST "127.0.0.1"
 #endif
 #define SERVER_PORT 3333
 #define TRANSMIT_RETRY_COUNT 30
 #define TRANSMIT_RETRY_DELAY_MS 1000
-
-#define WIFI_CONNECTED_BIT BIT0
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -59,8 +49,15 @@ typedef struct __attribute__((packed)) {
     uint32_t sample_count;
 } pcm_clip_header_t;
 
-static EventGroupHandle_t wifi_event_group;
-static audio_capture_task_t capture_task;
+typedef struct {
+    const int16_t *first_segment;
+    size_t first_segment_samples;
+    const int16_t *second_segment;
+    size_t second_segment_samples;
+    size_t total_samples;
+} pcm_snapshot_view_t;
+
+static wifi_provisioning_t wifi_provisioning;
 
 static void print_status(const char *status)
 {
@@ -81,108 +78,101 @@ static void init_led(void)
     set_led(0);
 }
 
-static void wifi_event_handler(
-    void *arg,
-    esp_event_base_t event_base,
-    int32_t event_id,
-    void *event_data)
+static void init_audio_capture(audio_capture_t *capture)
 {
-    (void) arg;
-    (void) event_data;
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        print_status("WIFI_CONNECTING");
-        ESP_LOGI(TAG, "Wi-Fi started, attempting connection");
-        esp_wifi_connect();
-        return;
-    }
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
-        print_status("WIFI_DISCONNECTED");
-        ESP_LOGW(TAG, "Wi-Fi disconnected, reconnecting");
-        esp_wifi_connect();
-        return;
-    }
-
-    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
-        print_status("WIFI_CONNECTED");
-        ESP_LOGI(TAG, "Wi-Fi connected, IP=" IPSTR, IP2STR(&event->ip_info.ip));
-        xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    }
-}
-
-static void init_wifi(void)
-{
-    wifi_init_config_t wifi_init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    wifi_config_t wifi_cfg = {
-        .sta = {
-            .scan_method = WIFI_ALL_CHANNEL_SCAN,
-            .failure_retry_cnt = 5,
-        },
-    };
-
-    memcpy(wifi_cfg.sta.ssid, WIFI_SSID, sizeof(WIFI_SSID));
-    memcpy(wifi_cfg.sta.password, WIFI_PASSWORD, sizeof(WIFI_PASSWORD));
-
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_event_group = xEventGroupCreate();
-    ESP_ERROR_CHECK(wifi_event_group ? ESP_OK : ESP_ERR_NO_MEM);
-
-    ESP_ERROR_CHECK(esp_wifi_init(&wifi_init_cfg));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-}
-
-static void init_audio_capture_task(void)
-{
-    audio_capture_task_config_t config = {
+    audio_capture_config_t config = {
         .sample_rate_hz = SAMPLE_RATE_HZ,
         .dma_frame_count = DMA_FRAME_COUNT,
-        .chunk_samples = DMA_FRAME_COUNT,
-        .ring_capacity_samples = SAMPLE_RATE_HZ * PCM_RING_DURATION_SECONDS,
-        .task_stack_size = 4096,
-        .task_priority = 5,
-        .task_core_id = tskNO_AFFINITY,
     };
 
-    ESP_ERROR_CHECK(audio_capture_task_start(&capture_task, &config));
+    ESP_ERROR_CHECK(audio_capture_init(capture, &config));
 }
 
-static bool wait_for_audio_samples(size_t target_samples, TickType_t timeout_ticks)
+static bool build_latest_snapshot_view(
+    const pcm_ring_buffer_t *ring_buffer,
+    size_t sample_count,
+    pcm_snapshot_view_t *view)
 {
-    TickType_t start_ticks = xTaskGetTickCount();
+    size_t latest_count = 0;
+    size_t read_index = 0;
+    size_t first_count = 0;
 
-    while ((xTaskGetTickCount() - start_ticks) < timeout_ticks) {
-        if (audio_capture_task_available_samples(&capture_task) >= target_samples) {
-            return true;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(20));
+    if (ring_buffer == NULL || view == NULL || sample_count == 0) {
+        return false;
     }
 
-    return audio_capture_task_available_samples(&capture_task) >= target_samples;
+    memset(view, 0, sizeof(*view));
+
+    latest_count = sample_count < ring_buffer->size ? sample_count : ring_buffer->size;
+    if (latest_count != sample_count) {
+        return false;
+    }
+
+    read_index = (ring_buffer->write_index + ring_buffer->capacity - latest_count) % ring_buffer->capacity;
+    first_count = ring_buffer->capacity - read_index;
+    if (first_count > latest_count) {
+        first_count = latest_count;
+    }
+
+    view->first_segment = &ring_buffer->storage[read_index];
+    view->first_segment_samples = first_count;
+    view->second_segment = ring_buffer->storage;
+    view->second_segment_samples = latest_count - first_count;
+    view->total_samples = latest_count;
+    return true;
+}
+
+static bool fill_audio_ring_for_duration(
+    audio_capture_t *capture,
+    pcm_ring_buffer_t *ring_buffer,
+    int16_t *chunk_buffer,
+    size_t chunk_capacity_samples,
+    TickType_t duration_ticks,
+    uint64_t *total_samples_captured)
+{
+    TickType_t start_ticks = xTaskGetTickCount();
+    TickType_t last_log_ticks = start_ticks;
+    uint64_t total_captured = 0;
+
+    while ((xTaskGetTickCount() - start_ticks) < duration_ticks ||
+           pcm_ring_buffer_size(ring_buffer) < TOTAL_PCM_SAMPLES) {
+        size_t samples_read = 0;
+
+        ESP_ERROR_CHECK(audio_capture_read(
+            capture,
+            chunk_buffer,
+            chunk_capacity_samples,
+            &samples_read,
+            portMAX_DELAY));
+
+        if (samples_read == 0) {
+            continue;
+        }
+
+        pcm_ring_buffer_write(ring_buffer, chunk_buffer, samples_read);
+        total_captured += samples_read;
+
+        if ((xTaskGetTickCount() - last_log_ticks) >= pdMS_TO_TICKS(1000)) {
+            ESP_LOGI(
+                TAG,
+                "Warming audio ring: available=%u target=%u total_captured=%" PRIu64,
+                (unsigned) pcm_ring_buffer_size(ring_buffer),
+                (unsigned) TOTAL_PCM_SAMPLES,
+                total_captured);
+            last_log_ticks = xTaskGetTickCount();
+        }
+    }
+
+    if (total_samples_captured != NULL) {
+        *total_samples_captured = total_captured;
+    }
+
+    return pcm_ring_buffer_size(ring_buffer) >= TOTAL_PCM_SAMPLES;
 }
 
 static bool wait_for_wifi_connection(TickType_t timeout_ticks)
 {
-    EventBits_t bits = xEventGroupWaitBits(
-        wifi_event_group,
-        WIFI_CONNECTED_BIT,
-        pdFALSE,
-        pdFALSE,
-        timeout_ticks);
-
-    return (bits & WIFI_CONNECTED_BIT) != 0;
+    return wifi_station_wait_until_connected(&wifi_provisioning.station, timeout_ticks);
 }
 
 static bool send_all(int sock, const void *data, size_t length)
@@ -203,7 +193,29 @@ static bool send_all(int sock, const void *data, size_t length)
     return true;
 }
 
-static bool transmit_pcm_clip(const int16_t *pcm_buffer, uint32_t sample_count)
+static bool send_pcm_payload_segments(
+    int sock,
+    const int16_t *first_segment,
+    size_t first_segment_samples,
+    const int16_t *second_segment,
+    size_t second_segment_samples)
+{
+    if (first_segment_samples > 0 &&
+        !send_all(sock, first_segment, first_segment_samples * sizeof(int16_t))) {
+        return false;
+    }
+
+    if (second_segment_samples > 0 &&
+        !send_all(sock, second_segment, second_segment_samples * sizeof(int16_t))) {
+        return false;
+    }
+
+    return true;
+}
+
+static bool transmit_pcm_clip(
+    const pcm_snapshot_view_t *snapshot_view,
+    uint32_t sample_count)
 {
     pcm_clip_header_t header = {
         .magic = {'P', 'C', 'M', '1'},
@@ -220,6 +232,10 @@ static bool transmit_pcm_clip(const int16_t *pcm_buffer, uint32_t sample_count)
     char port_string[8];
     bool success = false;
 
+    if (snapshot_view == NULL || snapshot_view->total_samples != sample_count) {
+        return false;
+    }
+
     snprintf(port_string, sizeof(port_string), "%d", SERVER_PORT);
 
     if (getaddrinfo(SERVER_HOST, port_string, &hints, &address_info) != 0 || address_info == NULL) {
@@ -234,10 +250,13 @@ static bool transmit_pcm_clip(const int16_t *pcm_buffer, uint32_t sample_count)
         }
 
         if (connect(sock, address->ai_addr, address->ai_addrlen) == 0) {
-            size_t payload_size = sample_count * sizeof(int16_t);
-
             success = send_all(sock, &header, sizeof(header)) &&
-                send_all(sock, pcm_buffer, payload_size);
+                send_pcm_payload_segments(
+                    sock,
+                    snapshot_view->first_segment,
+                    snapshot_view->first_segment_samples,
+                    snapshot_view->second_segment,
+                    snapshot_view->second_segment_samples);
             close(sock);
             break;
         }
@@ -250,7 +269,9 @@ static bool transmit_pcm_clip(const int16_t *pcm_buffer, uint32_t sample_count)
     return success;
 }
 
-static void transmit_with_retries(const int16_t *pcm_buffer, uint32_t sample_count)
+static void transmit_with_retries(
+    const pcm_snapshot_view_t *snapshot_view,
+    uint32_t sample_count)
 {
     for (int attempt = 1; attempt <= TRANSMIT_RETRY_COUNT; ++attempt) {
         print_status("WAITING_FOR_WIFI");
@@ -268,7 +289,7 @@ static void transmit_with_retries(const int16_t *pcm_buffer, uint32_t sample_cou
             SERVER_PORT,
             attempt,
             TRANSMIT_RETRY_COUNT);
-        if (transmit_pcm_clip(pcm_buffer, sample_count)) {
+        if (transmit_pcm_clip(snapshot_view, sample_count)) {
             print_status("SEND_OK");
             ESP_LOGI(TAG, "PCM clip upload complete");
             return;
@@ -284,9 +305,14 @@ static void transmit_with_retries(const int16_t *pcm_buffer, uint32_t sample_cou
 
 void app_main(void)
 {
-    int16_t *pcm_buffer = NULL;
+    audio_capture_t audio_capture = {0};
+    pcm_ring_buffer_t pcm_ring_buffer = {0};
+    pcm_snapshot_view_t snapshot_view = {0};
+    int16_t *ring_storage = NULL;
+    int16_t *chunk_buffer = NULL;
     esp_err_t nvs_result;
-    size_t copied_samples = 0;
+    bool wifi_ready = false;
+    uint64_t total_samples_captured = 0;
 
     setvbuf(stdout, NULL, _IONBF, 0);
     print_status("STARTING");
@@ -305,39 +331,59 @@ void app_main(void)
     ESP_LOGI(TAG, "Audio format: %d Hz, %d-bit, mono", SAMPLE_RATE_HZ, BITS_PER_SAMPLE);
     ESP_LOGI(TAG, "Upload target: %s:%d", SERVER_HOST, SERVER_PORT);
     ESP_LOGI(TAG, "Rolling ring length: %d seconds", PCM_RING_DURATION_SECONDS);
+    ESP_LOGI(TAG, "Provisioned Wi-Fi credentials are stored in NVS");
 
-    init_audio_capture_task();
-    init_wifi();
+    ESP_ERROR_CHECK(wifi_provisioning_init(&wifi_provisioning));
+    ESP_ERROR_CHECK(wifi_provisioning_bootstrap(&wifi_provisioning, pdMS_TO_TICKS(30000), &wifi_ready));
+    if (!wifi_ready) {
+        print_status("PROVISIONING");
+        ESP_LOGI(TAG, "Waiting in provisioning mode until Wi-Fi credentials are submitted");
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 
-    pcm_buffer = heap_caps_malloc(TOTAL_PCM_SAMPLES * sizeof(int16_t), MALLOC_CAP_8BIT);
-    ESP_ERROR_CHECK(pcm_buffer ? ESP_OK : ESP_ERR_NO_MEM);
+    print_status("WIFI_CONNECTED");
+    ring_storage = heap_caps_malloc(
+        SAMPLE_RATE_HZ * PCM_RING_DURATION_SECONDS * sizeof(int16_t),
+        MALLOC_CAP_8BIT);
+    chunk_buffer = heap_caps_malloc(DMA_FRAME_COUNT * sizeof(int16_t), MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(ring_storage != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(chunk_buffer != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(pcm_ring_buffer_init(
+        &pcm_ring_buffer,
+        ring_storage,
+        SAMPLE_RATE_HZ * PCM_RING_DURATION_SECONDS));
+    init_audio_capture(&audio_capture);
 
     print_status("WARMING_AUDIO_RING");
-    vTaskDelay(pdMS_TO_TICKS(CAPTURE_DELAY_MS));
-
-    print_status("WAITING_FOR_AUDIO_RING");
     ESP_ERROR_CHECK(
-        wait_for_audio_samples(
-            TOTAL_PCM_SAMPLES,
-            pdMS_TO_TICKS((RECORD_DURATION_SECONDS * 1000) + 1000)) ? ESP_OK : ESP_ERR_TIMEOUT);
+        fill_audio_ring_for_duration(
+            &audio_capture,
+            &pcm_ring_buffer,
+            chunk_buffer,
+            DMA_FRAME_COUNT,
+            pdMS_TO_TICKS(CAPTURE_DELAY_MS),
+            &total_samples_captured) ? ESP_OK : ESP_ERR_TIMEOUT);
 
     print_status("SNAPSHOTTING_RING");
-    ESP_LOGI(TAG, "Copying the latest %u PCM samples from the rolling ring", (unsigned) TOTAL_PCM_SAMPLES);
+    ESP_LOGI(TAG, "Preparing the latest %u PCM samples from the rolling ring", (unsigned) TOTAL_PCM_SAMPLES);
     set_led(1);
-    copied_samples = audio_capture_task_snapshot_latest(&capture_task, pcm_buffer, TOTAL_PCM_SAMPLES);
+    ESP_ERROR_CHECK(build_latest_snapshot_view(&pcm_ring_buffer, TOTAL_PCM_SAMPLES, &snapshot_view) ? ESP_OK : ESP_ERR_INVALID_SIZE);
     set_led(0);
-    ESP_ERROR_CHECK(copied_samples == TOTAL_PCM_SAMPLES ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    ESP_ERROR_CHECK(snapshot_view.total_samples == TOTAL_PCM_SAMPLES ? ESP_OK : ESP_ERR_INVALID_SIZE);
     print_status("SNAPSHOT_READY");
     ESP_LOGI(
         TAG,
         "Snapshot ready, ring holds %u samples and has captured %" PRIu64 " total samples",
-        (unsigned) audio_capture_task_available_samples(&capture_task),
-        audio_capture_task_total_samples(&capture_task));
+        (unsigned) pcm_ring_buffer_size(&pcm_ring_buffer),
+        total_samples_captured);
 
-    transmit_with_retries(pcm_buffer, TOTAL_PCM_SAMPLES);
+    transmit_with_retries(&snapshot_view, TOTAL_PCM_SAMPLES);
 
-    audio_capture_task_stop(&capture_task);
-    free(pcm_buffer);
+    audio_capture_deinit(&audio_capture);
+    free(chunk_buffer);
+    free(ring_storage);
     print_status("IDLE");
     ESP_LOGI(TAG, "App finished, entering idle state");
 
