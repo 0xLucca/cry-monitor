@@ -5,3 +5,4 @@ matplotlib>=3.8
 numpy>=1.26
 librosa>=0.10
 soundfile>=0.12
+pyserial>=3.5
