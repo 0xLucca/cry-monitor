@@ -1,0 +1,8 @@
+{
+  "best_f1_threshold": {
+    "threshold": 0.25
+  },
+  "recommended_trigger_threshold": {
+    "threshold": 0.15
+  }
+}

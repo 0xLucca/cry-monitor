@@ -8,6 +8,10 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     uint32_t sample_rate_hz;
     size_t dma_frame_count;
@@ -27,5 +31,9 @@ esp_err_t audio_capture_read(
     size_t *samples_read,
     TickType_t timeout_ticks);
 void audio_capture_deinit(audio_capture_t *capture);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif  /* SENSOR_NODE_AUDIO_CAPTURE_H */

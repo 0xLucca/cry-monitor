@@ -1,0 +1,41 @@
+seed: 42
+data:
+  manifest_path: ./data/manifest.csv
+  sample_rate_hz: 16000
+  clip_duration_s: 1.0
+  frame_length: 400
+  frame_step: 160
+  fft_length: 512
+  num_mel_bins: 32
+  lower_hz: 80.0
+  upper_hz: 7600.0
+  batch_size: 64
+  shuffle_buffer: 4096
+  cache_validation: true
+  cache_test: true
+augment:
+  enabled: true
+  gain_db_max: 6.0
+  noise_stddev: 0.003
+model:
+  architecture: tiny_cnn
+  dropout_rate: 0.2
+  conv_channels:
+  - 8
+  - 16
+  - 24
+  dense_units: 16
+training:
+  epochs: 30
+  learning_rate: 0.001
+  early_stopping_patience: 8
+  reduce_lr_patience: 3
+  min_delta: 0.0005
+  class_weighting: balanced
+export:
+  output_dir: ./artifacts/colab_run
+  representative_samples: 128
+  tflite_float_name: cry_trigger_float32.tflite
+  tflite_int8_name: cry_trigger_int8.tflite
+  c_header_name: cry_trigger_model_data.h
+  c_array_name: g_cry_trigger_model

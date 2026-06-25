@@ -2,7 +2,7 @@
 #
 # Supported values:
 # - main: default application from src/main.c
-# - any prototype folder name under prototypes/, if it contains main.c
+# - any prototype folder name under prototypes/, if it contains main.c or main.cpp
 #
 # Default:
 # - main
@@ -33,18 +33,33 @@ else()
     set(prototype_dir
         ${CMAKE_SOURCE_DIR}/prototypes/${SENSOR_NODE_APP}
     )
-    set(prototype_main
+    set(prototype_main_c
         ${prototype_dir}/main.c
     )
+    set(prototype_main_cpp
+        ${prototype_dir}/main.cpp
+    )
 
-    if(EXISTS ${prototype_main})
+    if(EXISTS "${prototype_main_c}" OR EXISTS "${prototype_main_cpp}")
         file(GLOB prototype_sources
             ${prototype_dir}/*.c
+            ${prototype_dir}/*.cpp
         )
-        set(app_sources
-            ${prototype_sources}
-            ${common_sources}
-        )
+        set(app_sources ${prototype_sources})
+
+        if(SENSOR_NODE_APP STREQUAL "audio-ml-inference-serial")
+            # Keep this inference-only prototype self-contained to avoid mixed C/C++ warnings
+            # and unnecessary component pulls.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-filter-experiment")
+            # Keep this experiment self-contained to avoid mixed C/C++ warning flags.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-ml-live-trigger-wifi")
+            # This prototype reuses only the shared audio capture path.
+            list(APPEND app_sources
+                ${CMAKE_SOURCE_DIR}/src/modules/audio_capture/audio_capture.c
+            )
+        else()
+            list(APPEND app_sources ${common_sources})
+        endif()
     else()
         message(FATAL_ERROR "Unsupported SENSOR_NODE_APP value: ${SENSOR_NODE_APP}")
     endif()
@@ -55,5 +70,9 @@ message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 idf_component_register(
     SRCS ${app_sources}
     INCLUDE_DIRS "."
-    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server esp-dsp
+    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server esp-dsp esp-tflite-micro
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-error>
 )

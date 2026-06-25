@@ -17,7 +17,7 @@ prototypes_dir="${project_dir}/prototypes"
 
 if [ "$app" = "main" ]; then
     app_dir="${project_dir}/src"
-elif [ -f "${prototypes_dir}/${app}/main.c" ]; then
+elif [ -f "${prototypes_dir}/${app}/main.c" ] || [ -f "${prototypes_dir}/${app}/main.cpp" ]; then
     app_dir="${prototypes_dir}/${app}"
 else
     echo "Unsupported app: ${app}" >&2

@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import tensorflow as tf
 
-from .data import build_datasets
+from .data import LABEL_TO_ID, build_datasets
 from .export import export_c_array_header, export_tflite_models
 from .models import build_model
 
@@ -23,6 +23,31 @@ def _compute_class_weights(train_df):
         0: total / (2.0 * counts.get(0, 1)),
         1: total / (2.0 * counts.get(1, 1)),
     }
+
+
+def _resolve_class_weights(config, train_df):
+    mode = config["training"].get("class_weighting", "balanced")
+    if mode in (None, "none"):
+        return None
+
+    if mode == "balanced":
+        return _compute_class_weights(train_df)
+
+    if mode == "manual":
+        raw_weights = config["training"].get("class_weights")
+        if not isinstance(raw_weights, dict) or not raw_weights:
+            raise ValueError(
+                "Manual class weighting requires a non-empty training.class_weights mapping."
+            )
+
+        class_weight = {}
+        for label, label_id in LABEL_TO_ID.items():
+            if label not in raw_weights:
+                raise ValueError(f"Missing manual class weight for label: {label}")
+            class_weight[label_id] = float(raw_weights[label])
+        return class_weight
+
+    raise ValueError(f"Unsupported class_weighting mode: {mode}")
 
 
 def run_training(config):
@@ -77,9 +102,7 @@ def run_training(config):
         tf.keras.callbacks.CSVLogger(str(output_dir / "training_log.csv")),
     ]
 
-    class_weight = None
-    if config["training"]["class_weighting"] == "balanced":
-        class_weight = _compute_class_weights(datasets["train_df"])
+    class_weight = _resolve_class_weights(config, datasets["train_df"])
 
     history = model.fit(
         train_ds,
