@@ -53,10 +53,7 @@ else()
         elseif(SENSOR_NODE_APP STREQUAL "audio-filter-experiment")
             # Keep this experiment self-contained to avoid mixed C/C++ warning flags.
         elseif(SENSOR_NODE_APP STREQUAL "audio-ml-live-trigger-wifi")
-            # This prototype reuses only the shared audio capture path.
-            list(APPEND app_sources
-                ${CMAKE_SOURCE_DIR}/src/modules/audio_capture/audio_capture.c
-            )
+            # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
         else()
             list(APPEND app_sources ${common_sources})
         endif()

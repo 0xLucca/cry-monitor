@@ -9,3 +9,9 @@ Build `audio-ml-inference-serial`. Run `python audio-ml-inference-serial/run_ser
 ## Rerecord labeled samples
 
 Build `audio-dataset-rerecord`. Put the speaker at a fixed distance from the ESP32 microphone. Connect the host and board to the same LAN. Run `python audio-dataset-rerecord/rerecord_dataset.py --serial-port "$ESP_PORT" --source-root /path/to/labeled-wavs --output-root /tmp/rerecorded --server-host "$HOST_LAN_IP"`. The host plays each source WAV and stores the returned microphone recording under its original class. The default player is macOS `afplay`.
+
+## Filtering and conditioning
+
+From `audio-filter-experiment`, run `python generate_assets.py --original-wav /path/to/reference.wav --recorded-wav /path/to/microphone.wav` with matching clips at least three seconds long. Build `audio-filter-experiment` to compare the raw and conditioned windows on the ESP32. The checked-in fixture uses synthetic tones so you can build before collecting recordings. Run `python validate_firmware_conditioning.py --original-wav /path/to/reference.wav --recorded-wav /path/to/microphone.wav` to compare both filter implementations on the host. For a host-side dataset comparison, see the command-line options in `audio-input-conditioning/preprocess_rerecorded_dataset.py` and `compare_inference_against_references.py`.
+
+The earlier `audio-ml-trigger` frontend prototype also includes a synthetic fixture. To regenerate both the firmware input and matching host reference from your own audio, run `frontend_reference.py --help` in `ml/esp32_trigger_model`.

@@ -11,6 +11,7 @@
 
 #include "esp_check.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -19,6 +20,7 @@
 #include "freertos/event_groups.h"
 #include "nvs_flash.h"
 
+#include "audio_conditioning.h"
 #include "feature_quantizer.h"
 #include "model_runner.h"
 #include "modules/audio_capture/audio_capture.h"
@@ -41,8 +43,8 @@ constexpr TickType_t kAudioReadTimeoutTicks = pdMS_TO_TICKS(1000);
 constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
 constexpr int kRefractoryPeriodMs = 4000;
-constexpr float kTriggerThreshold = MODEL_RUNNER_FALLBACK_THRESHOLD;
-constexpr int kTriggerConsecutiveWindows = 2;
+constexpr float kTriggerThreshold = MODEL_RUNNER_RECOMMENDED_THRESHOLD;
+constexpr int kTriggerConsecutiveWindows = 1;
 
 constexpr const char *kWifiSsid = "";
 constexpr const char *kWifiPassword = "";
@@ -67,12 +69,47 @@ typedef struct __attribute__((packed)) {
 static EventGroupHandle_t s_wifi_event_group = NULL;
 static audio_capture_t s_capture = {};
 static int16_t s_inference_window[kInferenceWindowSamples];
+static int16_t *s_conditioned_inference_window = nullptr;
 static int16_t s_capture_read_buffer[kCaptureReadBufferSamples];
 static int8_t s_quantized_input[MODEL_RUNNER_INPUT_ROWS][MODEL_RUNNER_INPUT_COLS];
+static float *s_conditioning_scratch = nullptr;
 static size_t s_window_filled = 0;
 static uint32_t s_trigger_sequence = 0;
 static int64_t s_last_trigger_time_us = 0;
 static int s_positive_streak = 0;
+
+static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
+{
+    void *buffer = heap_caps_malloc(size_bytes, caps);
+    ESP_LOGI(
+        TAG,
+        "allocate_buffer name=%s size=%u caps=0x%08x ptr=%p internal_free=%u spiram_free=%u",
+        name,
+        (unsigned) size_bytes,
+        (unsigned) caps,
+        buffer,
+        (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return buffer;
+}
+
+static esp_err_t allocate_runtime_buffers(void)
+{
+    s_conditioned_inference_window = (int16_t *) allocate_buffer(
+        kInferenceWindowSamples * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "conditioned_inference_window");
+    s_conditioning_scratch = (float *) allocate_buffer(
+        (kInferenceWindowSamples + (2 * AUDIO_CONDITIONING_PAD_LENGTH)) * sizeof(float),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "conditioning_scratch");
+
+    if (s_conditioned_inference_window == nullptr || s_conditioning_scratch == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
+}
 
 static void print_status(const char *status)
 {
@@ -338,13 +375,28 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
     return false;
 }
 
-static esp_err_t run_inference_window(model_runner_result_t *result, feature_quantizer_stats_t *stats)
+static esp_err_t run_inference_window(
+    model_runner_result_t *result,
+    feature_quantizer_stats_t *stats,
+    audio_conditioning_metrics_t *conditioning_metrics)
 {
     model_runner_quantization_t input_quant = model_runner_input_quantization();
 
     ESP_RETURN_ON_ERROR(
-        feature_quantizer_run(
+        audio_conditioning_apply(
             s_inference_window,
+            kInferenceWindowSamples,
+            &g_audio_conditioning_general,
+            s_conditioning_scratch,
+            kInferenceWindowSamples + (2 * AUDIO_CONDITIONING_PAD_LENGTH),
+            s_conditioned_inference_window,
+            conditioning_metrics),
+        TAG,
+        "Audio conditioning failed");
+
+    ESP_RETURN_ON_ERROR(
+        feature_quantizer_run(
+            s_conditioned_inference_window,
             kInferenceWindowSamples,
             input_quant.scale,
             input_quant.zero_point,
@@ -365,9 +417,11 @@ extern "C" void app_main(void)
         .dma_frame_count = kDmaFrameCount,
     };
     feature_quantizer_stats_t stats = {};
+    audio_conditioning_metrics_t conditioning_metrics = {};
     model_runner_result_t result = {};
     size_t samples_until_inference = kInferenceHopSamples;
 
+    ESP_ERROR_CHECK(allocate_runtime_buffers());
     ESP_ERROR_CHECK(nvs_flash_init());
     init_wifi();
     ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
@@ -382,6 +436,14 @@ extern "C" void app_main(void)
         kTriggerConsecutiveWindows,
         kServerHost,
         kServerPort);
+    ESP_LOGI(
+        TAG,
+        "Conditioning config: lowpass=%dHz target_rms=%.3f max_gain_db=%.1f target_peak=%.2f pad=%u",
+        AUDIO_CONDITIONING_LOWPASS_HZ,
+        AUDIO_CONDITIONING_TARGET_RMS,
+        AUDIO_CONDITIONING_MAX_GAIN_DB,
+        AUDIO_CONDITIONING_TARGET_PEAK,
+        (unsigned) AUDIO_CONDITIONING_PAD_LENGTH);
     print_status("LISTENING");
 
     while (true) {
@@ -402,7 +464,7 @@ extern "C" void app_main(void)
             continue;
         }
 
-        ESP_ERROR_CHECK(run_inference_window(&result, &stats));
+        ESP_ERROR_CHECK(run_inference_window(&result, &stats, &conditioning_metrics));
         bool score_above_threshold = result.output_score >= kTriggerThreshold;
         if (score_above_threshold) {
             s_positive_streak += 1;
@@ -411,14 +473,19 @@ extern "C" void app_main(void)
         }
         ESP_LOGI(
             TAG,
-            "Inference score=%.6f threshold=%.2f above=%d streak=%d duration_ms=%.3f mean=%.6f std=%.6f",
+            "Inference score=%.6f threshold=%.2f above=%d streak=%d duration_ms=%.3f mean=%.6f std=%.6f "
+            "input_rms=%.6f output_rms=%.6f gain_db=%.3f peak=%.6f",
             result.output_score,
             kTriggerThreshold,
             score_above_threshold ? 1 : 0,
             s_positive_streak,
             (float) result.duration_us / 1000.0f,
             stats.mean,
-            stats.std);
+            stats.std,
+            conditioning_metrics.input_rms,
+            conditioning_metrics.output_rms,
+            conditioning_metrics.applied_gain_db,
+            conditioning_metrics.output_peak);
 
         if (!score_above_threshold) {
             continue;
