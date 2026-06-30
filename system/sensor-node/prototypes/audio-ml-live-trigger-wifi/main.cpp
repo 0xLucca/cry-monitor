@@ -18,6 +18,8 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 
 #include "audio_conditioning.h"
@@ -38,8 +40,11 @@ constexpr size_t kPostTriggerSamples = 16000;
 constexpr size_t kClipSampleCount = kInferenceWindowSamples + kPostTriggerSamples;
 constexpr size_t kCaptureReadBufferSamples = 512;
 constexpr size_t kDmaFrameCount = 256;
+constexpr size_t kCaptureTaskStackBytes = 4096;
+constexpr size_t kInferenceTaskStackBytes = 12288;
 
 constexpr TickType_t kAudioReadTimeoutTicks = pdMS_TO_TICKS(1000);
+constexpr TickType_t kTriggerCaptureTimeoutTicks = pdMS_TO_TICKS(3000);
 constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
 constexpr int kRefractoryPeriodMs = 4000;
@@ -52,6 +57,7 @@ constexpr const char *kServerHost = "192.0.2.1";
 constexpr int kServerPort = 3333;
 
 constexpr EventBits_t kWifiConnectedBit = BIT0;
+constexpr EventBits_t kPostTriggerReadyBit = BIT0;
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -67,16 +73,24 @@ typedef struct __attribute__((packed)) {
 } trigger_clip_header_t;
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
+static EventGroupHandle_t s_capture_event_group = NULL;
+static SemaphoreHandle_t s_audio_mutex = NULL;
+static TaskHandle_t s_inference_task_handle = NULL;
 static audio_capture_t s_capture = {};
 static int16_t s_inference_window[kInferenceWindowSamples];
+static int16_t *s_processing_window = nullptr;
+static int16_t *s_trigger_clip = nullptr;
 static int16_t *s_conditioned_inference_window = nullptr;
 static int16_t s_capture_read_buffer[kCaptureReadBufferSamples];
 static int8_t s_quantized_input[MODEL_RUNNER_INPUT_ROWS][MODEL_RUNNER_INPUT_COLS];
 static float *s_conditioning_scratch = nullptr;
 static size_t s_window_filled = 0;
+static size_t s_samples_since_inference = 0;
+static size_t s_post_trigger_filled = 0;
 static uint32_t s_trigger_sequence = 0;
 static int64_t s_last_trigger_time_us = 0;
 static int s_positive_streak = 0;
+static bool s_post_trigger_capture_active = false;
 
 static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
 {
@@ -99,12 +113,23 @@ static esp_err_t allocate_runtime_buffers(void)
         kInferenceWindowSamples * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
         "conditioned_inference_window");
+    s_processing_window = (int16_t *) allocate_buffer(
+        kInferenceWindowSamples * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "processing_window");
+    s_trigger_clip = (int16_t *) allocate_buffer(
+        kClipSampleCount * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "trigger_clip");
     s_conditioning_scratch = (float *) allocate_buffer(
         (kInferenceWindowSamples + (2 * AUDIO_CONDITIONING_PAD_LENGTH)) * sizeof(float),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
         "conditioning_scratch");
 
-    if (s_conditioned_inference_window == nullptr || s_conditioning_scratch == nullptr) {
+    if (s_conditioned_inference_window == nullptr ||
+        s_processing_window == nullptr ||
+        s_trigger_clip == nullptr ||
+        s_conditioning_scratch == nullptr) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -245,45 +270,55 @@ static void slide_window_append(const int16_t *samples, size_t sample_count)
     s_window_filled = kInferenceWindowSamples;
 }
 
-static esp_err_t capture_samples(size_t sample_count, bool append_to_window, int sock)
+static void capture_task(void *arg)
 {
-    size_t captured = 0;
+    (void) arg;
 
-    while (captured < sample_count) {
-        size_t samples_requested = sample_count - captured;
+    while (true) {
         size_t samples_read = 0;
+        bool post_trigger_completed = false;
 
-        if (samples_requested > kCaptureReadBufferSamples) {
-            samples_requested = kCaptureReadBufferSamples;
-        }
-
-        ESP_RETURN_ON_ERROR(
+        ESP_ERROR_CHECK(
             audio_capture_read(
                 &s_capture,
                 s_capture_read_buffer,
-                samples_requested,
+                kCaptureReadBufferSamples,
                 &samples_read,
-                kAudioReadTimeoutTicks),
-            TAG,
-            "Audio capture read failed");
+                kAudioReadTimeoutTicks));
 
         if (samples_read == 0) {
             continue;
         }
 
-        if (append_to_window) {
-            slide_window_append(s_capture_read_buffer, samples_read);
+        xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+        slide_window_append(s_capture_read_buffer, samples_read);
+        s_samples_since_inference += samples_read;
+
+        if (s_post_trigger_capture_active) {
+            size_t remaining = kPostTriggerSamples - s_post_trigger_filled;
+            size_t to_copy = samples_read < remaining ? samples_read : remaining;
+
+            memcpy(
+                &s_trigger_clip[kInferenceWindowSamples + s_post_trigger_filled],
+                s_capture_read_buffer,
+                to_copy * sizeof(int16_t));
+            s_post_trigger_filled += to_copy;
+
+            if (s_post_trigger_filled >= kPostTriggerSamples) {
+                s_post_trigger_capture_active = false;
+                post_trigger_completed = true;
+            }
+        }
+        xSemaphoreGive(s_audio_mutex);
+
+        if (s_inference_task_handle != NULL) {
+            xTaskNotifyGive(s_inference_task_handle);
         }
 
-        if (sock >= 0 &&
-            !send_all(sock, s_capture_read_buffer, samples_read * sizeof(int16_t))) {
-            return ESP_FAIL;
+        if (post_trigger_completed) {
+            xEventGroupSetBits(s_capture_event_group, kPostTriggerReadyBit);
         }
-
-        captured += samples_read;
     }
-
-    return ESP_OK;
 }
 
 static int connect_to_receiver(void)
@@ -360,8 +395,7 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
             kTriggerThreshold);
 
         if (!send_all(sock, &header, sizeof(header)) ||
-            !send_all(sock, s_inference_window, sizeof(s_inference_window)) ||
-            capture_samples(kPostTriggerSamples, true, sock) != ESP_OK) {
+            !send_all(sock, s_trigger_clip, kClipSampleCount * sizeof(int16_t))) {
             ESP_LOGE(TAG, "Trigger clip upload failed for sequence %lu", (unsigned long) sequence);
             close(sock);
             vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
@@ -408,24 +442,60 @@ static esp_err_t run_inference_window(
     return model_runner_run(&s_quantized_input[0][0], MODEL_RUNNER_INPUT_ELEMENT_COUNT, result);
 }
 
-}  // namespace
-
-extern "C" void app_main(void)
+static bool snapshot_latest_window(void)
 {
-    audio_capture_config_t capture_config = {
-        .sample_rate_hz = kSampleRateHz,
-        .dma_frame_count = kDmaFrameCount,
-    };
+    bool ready = false;
+
+    xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    if (s_window_filled >= kInferenceWindowSamples &&
+        s_samples_since_inference >= kInferenceHopSamples) {
+        memcpy(s_processing_window, s_inference_window, kInferenceWindowSamples * sizeof(int16_t));
+        s_samples_since_inference %= kInferenceHopSamples;
+        ready = true;
+    }
+    xSemaphoreGive(s_audio_mutex);
+
+    return ready;
+}
+
+static bool arm_post_trigger_capture(void)
+{
+    bool armed = false;
+
+    xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    if (!s_post_trigger_capture_active) {
+        memcpy(s_trigger_clip, s_processing_window, kInferenceWindowSamples * sizeof(int16_t));
+        s_post_trigger_filled = 0;
+        s_post_trigger_capture_active = true;
+        armed = true;
+    }
+    xSemaphoreGive(s_audio_mutex);
+
+    if (armed) {
+        xEventGroupClearBits(s_capture_event_group, kPostTriggerReadyBit);
+    }
+
+    return armed;
+}
+
+static bool wait_for_post_trigger_capture(void)
+{
+    EventBits_t bits = xEventGroupWaitBits(
+        s_capture_event_group,
+        kPostTriggerReadyBit,
+        pdFALSE,
+        pdFALSE,
+        kTriggerCaptureTimeoutTicks);
+
+    return (bits & kPostTriggerReadyBit) != 0;
+}
+
+static void inference_task(void *arg)
+{
+    (void) arg;
     feature_quantizer_stats_t stats = {};
     audio_conditioning_metrics_t conditioning_metrics = {};
     model_runner_result_t result = {};
-    size_t samples_until_inference = kInferenceHopSamples;
-
-    ESP_ERROR_CHECK(allocate_runtime_buffers());
-    ESP_ERROR_CHECK(nvs_flash_init());
-    init_wifi();
-    ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
-    ESP_ERROR_CHECK(model_runner_init());
 
     ESP_LOGI(
         TAG,
@@ -447,23 +517,12 @@ extern "C" void app_main(void)
     print_status("LISTENING");
 
     while (true) {
-        size_t chunk_target = samples_until_inference;
-
-        if (chunk_target > kInferenceHopSamples) {
-            chunk_target = kInferenceHopSamples;
-        }
-
-        ESP_ERROR_CHECK(capture_samples(chunk_target, true, -1));
-        if (samples_until_inference > chunk_target) {
-            samples_until_inference -= chunk_target;
-            continue;
-        }
-        samples_until_inference = kInferenceHopSamples;
-
-        if (s_window_filled < kInferenceWindowSamples) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!snapshot_latest_window()) {
             continue;
         }
 
+        memcpy(s_inference_window, s_processing_window, kInferenceWindowSamples * sizeof(int16_t));
         ESP_ERROR_CHECK(run_inference_window(&result, &stats, &conditioning_metrics));
         bool score_above_threshold = result.output_score >= kTriggerThreshold;
         if (score_above_threshold) {
@@ -504,6 +563,19 @@ extern "C" void app_main(void)
         s_last_trigger_time_us = esp_timer_get_time();
         s_positive_streak = 0;
         print_status("TRIGGERED");
+        if (!arm_post_trigger_capture()) {
+            ESP_LOGW(TAG, "Post-trigger capture already active, suppressing trigger");
+            print_status("CLIP_SEND_FAILED");
+            continue;
+        }
+        if (!wait_for_post_trigger_capture()) {
+            ESP_LOGE(TAG, "Timed out waiting for post-trigger capture");
+            print_status("CLIP_SEND_FAILED");
+            xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+            s_post_trigger_capture_active = false;
+            xSemaphoreGive(s_audio_mutex);
+            continue;
+        }
         if (transmit_triggered_clip(s_trigger_sequence, &result)) {
             ESP_LOGI(TAG, "Trigger clip %lu sent successfully", (unsigned long) s_trigger_sequence);
             print_status("CLIP_SENT");
@@ -512,4 +584,47 @@ extern "C" void app_main(void)
             print_status("CLIP_SEND_FAILED");
         }
     }
+}
+
+}  // namespace
+
+extern "C" void app_main(void)
+{
+    audio_capture_config_t capture_config = {
+        .sample_rate_hz = kSampleRateHz,
+        .dma_frame_count = kDmaFrameCount,
+    };
+
+    ESP_ERROR_CHECK(allocate_runtime_buffers());
+    ESP_ERROR_CHECK(nvs_flash_init());
+    init_wifi();
+    s_audio_mutex = xSemaphoreCreateMutex();
+    s_capture_event_group = xEventGroupCreate();
+    ESP_ERROR_CHECK(s_audio_mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(s_capture_event_group != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
+    ESP_ERROR_CHECK(model_runner_init());
+    ESP_ERROR_CHECK(
+        xTaskCreatePinnedToCore(
+            capture_task,
+            "audio_capture",
+            kCaptureTaskStackBytes,
+            NULL,
+            tskIDLE_PRIORITY + 2,
+            NULL,
+            0) == pdPASS
+            ? ESP_OK
+            : ESP_FAIL);
+    ESP_ERROR_CHECK(
+        xTaskCreatePinnedToCore(
+            inference_task,
+            "audio_inference",
+            kInferenceTaskStackBytes,
+            NULL,
+            tskIDLE_PRIORITY + 1,
+            &s_inference_task_handle,
+            1) == pdPASS
+            ? ESP_OK
+            : ESP_FAIL);
+    vTaskDelete(NULL);
 }
