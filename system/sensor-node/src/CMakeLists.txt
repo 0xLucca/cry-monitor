@@ -50,9 +50,15 @@ else()
         if(SENSOR_NODE_APP STREQUAL "audio-ml-inference-serial")
             # Keep this inference-only prototype self-contained to avoid mixed C/C++ warnings
             # and unnecessary component pulls.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-ml-v3-inference-serial")
+            # Keep this v3 inference diagnostic self-contained.
         elseif(SENSOR_NODE_APP STREQUAL "audio-filter-experiment")
             # Keep this experiment self-contained to avoid mixed C/C++ warning flags.
         elseif(SENSOR_NODE_APP STREQUAL "audio-ml-live-trigger-wifi")
+            # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-ml-v3-live-trigger-wifi")
+            # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-dsp-cascade-trigger-wifi")
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
         else()
             list(APPEND app_sources ${common_sources})

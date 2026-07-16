@@ -4,6 +4,7 @@ data:
   manifest_path: ./data/manifest.csv
   sample_rate_hz: 16000
   clip_duration_s: 1.0
+  window_hop_s: 0.5
   frame_length: 400
   frame_step: 160
   fft_length: 512
@@ -11,9 +12,10 @@ data:
   lower_hz: 80.0
   upper_hz: 7600.0
   batch_size: 64
+  file_batch_size: 16
   shuffle_buffer: 4096
-  cache_validation: true
-  cache_test: true
+  cache_validation: false
+  cache_test: false
 
 augment:
   enabled: true

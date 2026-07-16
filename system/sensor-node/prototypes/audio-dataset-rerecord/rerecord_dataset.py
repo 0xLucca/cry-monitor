@@ -11,6 +11,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -19,7 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import librosa
+import numpy as np
 import serial
+import soundfile as sf
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -69,7 +73,7 @@ def detect_local_ipv4() -> str:
         probe.close()
 
 
-def validate_source_wav(path: Path) -> dict[str, Any]:
+def inspect_source_wav(path: Path) -> dict[str, Any]:
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
         sample_width = wav_file.getsampwidth()
@@ -81,33 +85,48 @@ def validate_source_wav(path: Path) -> dict[str, Any]:
         raise ValueError(f"{path} must be mono PCM16 WAV, got channels={channels}")
     if sample_width != EXPECTED_BITS_PER_SAMPLE // 8:
         raise ValueError(f"{path} must be 16-bit PCM, got sample_width={sample_width}")
-    if sample_rate != EXPECTED_SAMPLE_RATE:
-        raise ValueError(f"{path} must be {EXPECTED_SAMPLE_RATE} Hz, got sample_rate={sample_rate}")
     if compression != "NONE":
         raise ValueError(f"{path} must be uncompressed PCM WAV, got compression={compression}")
 
     return {
+        "source_sample_rate": sample_rate,
         "sample_count": frame_count,
         "duration_seconds": frame_count / float(sample_rate),
     }
 
 
-def collect_wav_paths(source_root: Path, label: str) -> list[tuple[str, Path]]:
-    labels = ("cry", "non_cry") if label == "all" else (label,)
-    collected: list[tuple[str, Path]] = []
+def collect_wav_paths(source_root: Path, label: str) -> list[tuple[str, Path, Path]]:
+    collected: list[tuple[str, Path, Path]] = []
 
-    for current_label in labels:
-        label_dir = source_root / current_label
-        if not label_dir.is_dir():
-            raise FileNotFoundError(f"Missing source label directory: {label_dir}")
-        for wav_path in sorted(label_dir.glob("*.wav")):
-            collected.append((current_label, wav_path.resolve()))
+    if label == "all":
+        for wav_path in sorted(source_root.rglob("*.wav")):
+            relative_path = wav_path.resolve().relative_to(source_root)
+            label_name = relative_path.parts[0] if len(relative_path.parts) > 1 else "root"
+            collected.append((label_name, wav_path.resolve(), relative_path))
+        return collected
+
+    label_dir = source_root / label
+    if not label_dir.is_dir():
+        raise FileNotFoundError(f"Missing source label directory: {label_dir}")
+
+    for wav_path in sorted(label_dir.rglob("*.wav")):
+        relative_path = wav_path.resolve().relative_to(source_root)
+        collected.append((label, wav_path.resolve(), relative_path))
 
     return collected
 
 
-def build_output_path(output_root: Path, label: str, source_path: Path) -> Path:
-    return output_root / label / f"{source_path.stem}_rerecorded{source_path.suffix}"
+def build_output_path(output_root: Path, relative_source_path: Path) -> Path:
+    return output_root / relative_source_path.parent / f"{relative_source_path.stem}_rerecorded{relative_source_path.suffix}"
+
+
+def prepare_playback_wav(source_path: Path, temp_dir: Path) -> tuple[Path, int]:
+    audio, _ = librosa.load(str(source_path), sr=EXPECTED_SAMPLE_RATE, mono=True)
+    clipped = np.clip(audio, -1.0, 0.9999695)
+    pcm16 = np.round(clipped * 32768.0).astype(np.int16)
+    playback_path = temp_dir / f"{source_path.stem}_playback_16k.wav"
+    sf.write(str(playback_path), pcm16, EXPECTED_SAMPLE_RATE, subtype="PCM_16")
+    return playback_path, int(pcm16.shape[0])
 
 
 def append_csv_row(path: Path, fieldnames: list[str], row: dict[str, Any]) -> None:
@@ -392,7 +411,7 @@ def build_row(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Rerecord the normalized cry/non_cry dataset through the ESP32 microphone path."
+        description="Rerecord a source WAV dataset through the ESP32 microphone path."
     )
     parser.add_argument("--serial-port", required=True, help="Serial port, for example /dev/cu.usbmodemXXXX")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
@@ -401,7 +420,11 @@ def main() -> int:
     parser.add_argument("--server-host", default="", help="IPv4 address the ESP32 should connect back to")
     parser.add_argument("--bind-host", default="0.0.0.0", help="Host interface to bind the TCP receiver")
     parser.add_argument("--server-port", type=int, default=3333, help="TCP port for incoming PCM1 clips")
-    parser.add_argument("--label", choices=("cry", "non_cry", "all"), default="all", help="Subset to rerecord")
+    parser.add_argument(
+        "--label",
+        default="all",
+        help="Subset directory under source-root to rerecord, or 'all' for the full tree",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Maximum number of clips to process")
     parser.add_argument(
         "--random",
@@ -443,6 +466,7 @@ def main() -> int:
 
     advertised_host = args.server_host or detect_local_ipv4()
     items = collect_wav_paths(source_root, args.label)
+    temp_playback_root = Path(tempfile.mkdtemp(prefix="audio-dataset-rerecord-"))
     if args.random:
         randomizer = random.Random(args.random_seed)
         randomizer.shuffle(items)
@@ -511,9 +535,9 @@ def main() -> int:
             },
         )
 
-        for index, (label, source_path) in enumerate(items):
+        for index, (label, source_path, relative_source_path) in enumerate(items):
             sample_id = sanitize_sample_id(index, label, source_path)
-            output_path = build_output_path(output_root, label, source_path)
+            output_path = build_output_path(output_root, relative_source_path)
             started_at = utc_now_iso()
             source_sample_count = 0
             received_sample_count: int | None = None
@@ -571,8 +595,8 @@ def main() -> int:
             receiver: CaptureReceiver | None = None
 
             try:
-                validation = validate_source_wav(source_path)
-                source_sample_count = int(validation["sample_count"])
+                validation = inspect_source_wav(source_path)
+                playback_path, source_sample_count = prepare_playback_wav(source_path, temp_playback_root)
                 drain_pending_connections(listener)
 
                 if args.overwrite and output_path.exists():
@@ -585,9 +609,10 @@ def main() -> int:
                 client.start(sample_id, args.start_delay_ms)
                 print(
                     f"[play] {label} {source_path.name} duration={validation['duration_seconds']:.3f}s "
+                    f"source_rate={validation['source_sample_rate']} playback_rate={EXPECTED_SAMPLE_RATE} "
                     f"samples={source_sample_count} start_delay_ms={args.start_delay_ms}"
                 )
-                play_wav(source_path, args.player_cmd)
+                play_wav(playback_path, args.player_cmd)
 
                 receiver.join(RECEIVE_TIMEOUT_SECONDS)
                 if receiver.is_alive():
@@ -712,6 +737,9 @@ def main() -> int:
     finally:
         client.close()
         listener.close()
+        for temp_wav in temp_playback_root.glob("*.wav"):
+            temp_wav.unlink()
+        temp_playback_root.rmdir()
 
     final_status = "completed" if failed_count == 0 else "completed_with_failures"
     final_progress = read_progress_state(progress_path)

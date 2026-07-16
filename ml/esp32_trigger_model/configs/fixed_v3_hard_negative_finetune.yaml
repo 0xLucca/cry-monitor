@@ -1,0 +1,50 @@
+seed: 42
+
+data:
+  manifest_path: /content/esp32_trigger_dataset_fixed_v3_hard_negatives/manifests/manifest.csv
+  sample_rate_hz: 16000
+  clip_duration_s: 1.0
+  window_hop_s: 0.25
+  remove_dc: true
+  frame_length: 400
+  frame_step: 160
+  fft_length: 512
+  num_mel_bins: 32
+  lower_hz: 80.0
+  upper_hz: 7600.0
+  batch_size: 64
+  file_batch_size: 32
+  shuffle_buffer: 8192
+  cache_validation: false
+  cache_test: false
+
+augment:
+  enabled: true
+  gain_db_max: 9.0
+  noise_stddev: 0.002
+
+model:
+  architecture: ds_cnn_v2
+  dropout_rate: 0.2
+  conv_channels: [16, 24, 40, 64]
+  dense_units: 0
+
+training:
+  epochs: 15
+  learning_rate: 0.0001
+  gradient_clipnorm: 1.0
+  early_stopping_patience: 5
+  reduce_lr_patience: 2
+  min_delta: 0.0005
+  class_weighting: none
+  sample_weighting: manifest
+  file_aggregation: linear_softmax
+  initial_model_path: /content/drive/MyDrive/cry-monitor/ml/esp32_trigger_model/artifacts/fixed_v2_ds_cnn_1s_shuffled/best_model.keras
+
+export:
+  output_dir: /content/drive/MyDrive/cry-monitor/ml/esp32_trigger_model/artifacts/fixed_v3_hard_negative_finetune
+  representative_samples: 256
+  tflite_float_name: cry_trigger_float32.tflite
+  tflite_int8_name: cry_trigger_int8.tflite
+  c_header_name: cry_trigger_model_data.h
+  c_array_name: g_cry_trigger_model

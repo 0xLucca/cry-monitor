@@ -3,7 +3,7 @@ from pathlib import Path
 import tensorflow as tf
 
 
-def export_tflite_models(model, train_ds, export_config):
+def export_tflite_models(model, representative_window_ds, export_config):
     output_dir = Path(export_config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -17,7 +17,7 @@ def export_tflite_models(model, train_ds, export_config):
 
     def representative_dataset():
         count = 0
-        for features, _ in train_ds.unbatch().batch(1):
+        for features, _ in representative_window_ds.unbatch().batch(1):
             yield [features]
             count += 1
             if count >= rep_count:

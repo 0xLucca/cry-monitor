@@ -21,27 +21,19 @@ def load_manifest(path):
     if invalid_splits:
         raise ValueError(f"Unsupported splits in manifest: {invalid_splits}")
     df = df.copy()
-    df["filepath"] = df["filepath"].astype(str)
+    dataset_root = manifest_path.parent.parent
+    df["filepath"] = df["filepath"].astype(str).map(
+        lambda value: str(
+            (dataset_root / value).resolve()
+            if not Path(value).is_absolute()
+            else Path(value).resolve()
+        )
+    )
     df["label_id"] = df["label"].map(LABEL_TO_ID).astype("int32")
+    if "sample_weight" not in df.columns:
+        df["sample_weight"] = 1.0
+    df["sample_weight"] = df["sample_weight"].astype("float32")
     return df
-
-
-def _crop_or_pad(audio, target_samples, training):
-    length = tf.shape(audio)[0]
-
-    def crop():
-        if training:
-            max_offset = length - target_samples
-            start = tf.random.uniform([], 0, max_offset + 1, dtype=tf.int32)
-        else:
-            start = tf.maximum((length - target_samples) // 2, 0)
-        return audio[start:start + target_samples]
-
-    def pad():
-        pad_amount = target_samples - length
-        return tf.pad(audio, [[0, pad_amount]])
-
-    return tf.cond(length >= target_samples, crop, pad)
 
 
 def _apply_augmentations(audio, config):
@@ -55,8 +47,7 @@ def _apply_augmentations(audio, config):
     audio = audio * gain
 
     noise = tf.random.normal(tf.shape(audio), stddev=noise_stddev)
-    audio = audio + noise
-    return tf.clip_by_value(audio, -1.0, 1.0)
+    return tf.clip_by_value(audio + noise, -1.0, 1.0)
 
 
 def _build_log_mel_fn(config):
@@ -78,6 +69,8 @@ def _build_log_mel_fn(config):
     )
 
     def to_log_mel(audio):
+        if bool(config["data"].get("remove_dc", False)):
+            audio = audio - tf.reduce_mean(audio)
         stft = tf.signal.stft(
             audio,
             frame_length=frame_length,
@@ -97,26 +90,88 @@ def _build_log_mel_fn(config):
     return to_log_mel
 
 
-def _decode_example(path, label, config, training, to_log_mel):
+def _extract_windows(audio, target_samples, hop_samples):
+    """Return overlapping windows, including a final window aligned to the file end."""
+    length = tf.shape(audio)[0]
+    padded_length = tf.maximum(length, target_samples)
+    audio = tf.pad(audio, [[0, padded_length - length]])
+    final_start = padded_length - target_samples
+
+    starts = tf.range(0, final_start + 1, hop_samples)
+    starts = tf.cond(
+        tf.equal(starts[-1], final_start),
+        lambda: starts,
+        lambda: tf.concat([starts, [final_start]], axis=0),
+    )
+    windows = tf.map_fn(
+        lambda start: audio[start:start + target_samples],
+        starts,
+        fn_output_signature=tf.TensorSpec(shape=(target_samples,), dtype=tf.float32),
+    )
+    return windows
+
+
+def _decode_file(path, label, config, training, to_log_mel):
     audio_bytes = tf.io.read_file(path)
     audio, sample_rate = tf.audio.decode_wav(audio_bytes, desired_channels=1)
     audio = tf.squeeze(audio, axis=-1)
     sample_rate = tf.cast(sample_rate, tf.int32)
     tf.debugging.assert_equal(sample_rate, int(config["data"]["sample_rate_hz"]))
 
-    target_samples = int(config["data"]["sample_rate_hz"] * config["data"]["clip_duration_s"])
-    audio = _crop_or_pad(audio, target_samples, training)
+    sample_rate_hz = int(config["data"]["sample_rate_hz"])
+    target_samples = int(sample_rate_hz * config["data"]["clip_duration_s"])
+    hop_samples = int(sample_rate_hz * config["data"]["window_hop_s"])
+    if hop_samples <= 0 or hop_samples > target_samples:
+        raise ValueError("data.window_hop_s must be greater than 0 and no longer than clip_duration_s.")
+
     if training:
         audio = _apply_augmentations(audio, config)
-    features = to_log_mel(audio)
-    return features, tf.cast(label, tf.float32)
+    windows = _extract_windows(audio, target_samples, hop_samples)
+
+    feature_shape = (
+        1 + (target_samples - int(config["data"]["frame_length"]))
+        // int(config["data"]["frame_step"]),
+        int(config["data"]["num_mel_bins"]),
+        1,
+    )
+    features = tf.map_fn(
+        to_log_mel,
+        windows,
+        fn_output_signature=tf.TensorSpec(shape=feature_shape, dtype=tf.float32),
+    )
+    mask = tf.ones([tf.shape(features)[0]], dtype=tf.bool)
+    return (features, mask), tf.cast(label, tf.float32)
 
 
-def _make_dataset(df, config, split):
+def _shuffle_training_rows(df, seed):
+    """Globally mix manifest rows before tf.data's bounded shuffle buffer.
+
+    The fixed-v2 manifest is intentionally sorted for reproducibility. Without
+    this full-dataframe shuffle, a bounded tf.data shuffle buffer can still
+    expose long single-label runs to the optimizer.
+    """
+    return df.sample(frac=1.0, random_state=int(seed)).reset_index(drop=True)
+
+
+def _make_file_dataset(df, config, split):
     training = split == "train"
-    paths = df["filepath"].tolist()
-    labels = df["label_id"].tolist()
-    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+    if training:
+        df = _shuffle_training_rows(df, config["seed"])
+    use_manifest_weights = (
+        training and config["training"].get("sample_weighting") == "manifest"
+    )
+    if use_manifest_weights:
+        dataset = tf.data.Dataset.from_tensor_slices(
+            (
+                df["filepath"].tolist(),
+                df["label_id"].tolist(),
+                df["sample_weight"].tolist(),
+            )
+        )
+    else:
+        dataset = tf.data.Dataset.from_tensor_slices(
+            (df["filepath"].tolist(), df["label_id"].tolist())
+        )
 
     if training:
         dataset = dataset.shuffle(
@@ -126,19 +181,77 @@ def _make_dataset(df, config, split):
         )
 
     to_log_mel = _build_log_mel_fn(config)
-    dataset = dataset.map(
-        lambda path, label: _decode_example(path, label, config, training, to_log_mel),
-        num_parallel_calls=tf.data.AUTOTUNE,
-    )
+    if use_manifest_weights:
+        def decode_with_weight(path, label, sample_weight):
+            inputs, decoded_label = _decode_file(
+                path, label, config, training, to_log_mel
+            )
+            return inputs, decoded_label, tf.cast(sample_weight, tf.float32)
+
+        dataset = dataset.map(
+            decode_with_weight,
+            num_parallel_calls=tf.data.AUTOTUNE,
+        )
+    else:
+        dataset = dataset.map(
+            lambda path, label: _decode_file(path, label, config, training, to_log_mel),
+            num_parallel_calls=tf.data.AUTOTUNE,
+        )
 
     if split == "val" and config["data"]["cache_validation"]:
         dataset = dataset.cache()
     if split == "test" and config["data"]["cache_test"]:
         dataset = dataset.cache()
 
-    dataset = dataset.batch(int(config["data"]["batch_size"]))
-    dataset = dataset.prefetch(tf.data.AUTOTUNE)
-    return dataset
+    feature_shape = (
+        None,
+        None,
+        int(config["data"]["num_mel_bins"]),
+        1,
+    )
+    batch_size = int(
+        config["data"].get("file_batch_size", config["data"]["batch_size"])
+    )
+    if use_manifest_weights:
+        dataset = dataset.padded_batch(
+            batch_size,
+            padded_shapes=((feature_shape, [None]), [], []),
+            padding_values=(
+                (tf.constant(0.0), tf.constant(False)),
+                tf.constant(0.0),
+                tf.constant(1.0),
+            ),
+        )
+    else:
+        dataset = dataset.padded_batch(
+            batch_size,
+            padded_shapes=((feature_shape, [None]), []),
+            padding_values=((tf.constant(0.0), tf.constant(False)), tf.constant(0.0)),
+        )
+    return dataset.prefetch(tf.data.AUTOTUNE)
+
+
+def _make_representative_window_dataset(df, config):
+    """Build unaugmented individual windows for TFLite calibration."""
+    dataset = tf.data.Dataset.from_tensor_slices(
+        (df["filepath"].tolist(), df["label_id"].tolist())
+    )
+    to_log_mel = _build_log_mel_fn(config)
+    dataset = dataset.map(
+        lambda path, label: _decode_file(path, label, config, False, to_log_mel),
+        num_parallel_calls=tf.data.AUTOTUNE,
+    )
+    dataset = dataset.flat_map(
+        lambda inputs, label: tf.data.Dataset.from_tensor_slices(
+            (inputs[0], tf.repeat(label, tf.shape(inputs[0])[0]))
+        )
+    )
+    dataset = dataset.shuffle(
+        int(config["data"]["shuffle_buffer"]),
+        seed=int(config["seed"]),
+        reshuffle_each_iteration=False,
+    )
+    return dataset.batch(int(config["data"]["batch_size"])).prefetch(tf.data.AUTOTUNE)
 
 
 def build_datasets(config):
@@ -150,9 +263,9 @@ def build_datasets(config):
     if train_df.empty or val_df.empty:
         raise ValueError("Manifest must contain non-empty train and val splits.")
 
-    train_ds = _make_dataset(train_df, config, "train")
-    val_ds = _make_dataset(val_df, config, "val")
-    test_ds = _make_dataset(test_df, config, "test") if not test_df.empty else None
+    train_ds = _make_file_dataset(train_df, config, "train")
+    val_ds = _make_file_dataset(val_df, config, "val")
+    test_ds = _make_file_dataset(test_df, config, "test") if not test_df.empty else None
 
     return {
         "manifest": manifest,
@@ -162,4 +275,5 @@ def build_datasets(config):
         "train_ds": train_ds,
         "val_ds": val_ds,
         "test_ds": test_ds,
+        "representative_window_ds": _make_representative_window_dataset(train_df, config),
     }

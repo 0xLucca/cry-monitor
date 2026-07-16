@@ -16,7 +16,7 @@
 namespace {
 
 constexpr size_t kTensorArenaSize = 128 * 1024;
-constexpr size_t kResolverOpCount = 5;
+constexpr size_t kResolverOpCount = 6;
 
 const char *TAG = "model_runner";
 
@@ -38,7 +38,8 @@ esp_err_t model_runner_init(void)
     }
 
     static tflite::MicroMutableOpResolver<kResolverOpCount> resolver;
-    if (resolver.AddConv2D() != kTfLiteOk || resolver.AddMaxPool2D() != kTfLiteOk ||
+    if (resolver.AddConv2D() != kTfLiteOk || resolver.AddDepthwiseConv2D() != kTfLiteOk ||
+        resolver.AddMaxPool2D() != kTfLiteOk ||
         resolver.AddMean() != kTfLiteOk || resolver.AddFullyConnected() != kTfLiteOk ||
         resolver.AddLogistic() != kTfLiteOk) {
         ESP_LOGE(TAG, "Failed to register one or more TFLite operators");

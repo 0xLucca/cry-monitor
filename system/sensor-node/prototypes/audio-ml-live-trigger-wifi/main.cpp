@@ -49,7 +49,7 @@ constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
 constexpr int kRefractoryPeriodMs = 4000;
 constexpr float kTriggerThreshold = MODEL_RUNNER_RECOMMENDED_THRESHOLD;
-constexpr int kTriggerConsecutiveWindows = 1;
+constexpr int kTriggerConsecutiveWindows = 2;
 
 constexpr const char *kWifiSsid = "";
 constexpr const char *kWifiPassword = "";
@@ -91,6 +91,7 @@ static uint32_t s_trigger_sequence = 0;
 static int64_t s_last_trigger_time_us = 0;
 static int s_positive_streak = 0;
 static bool s_post_trigger_capture_active = false;
+static bool s_inference_notification_pending = false;
 
 static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
 {
@@ -277,6 +278,7 @@ static void capture_task(void *arg)
     while (true) {
         size_t samples_read = 0;
         bool post_trigger_completed = false;
+        bool should_notify_inference = false;
 
         ESP_ERROR_CHECK(
             audio_capture_read(
@@ -293,6 +295,13 @@ static void capture_task(void *arg)
         xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
         slide_window_append(s_capture_read_buffer, samples_read);
         s_samples_since_inference += samples_read;
+        should_notify_inference =
+            s_window_filled >= kInferenceWindowSamples &&
+            s_samples_since_inference >= kInferenceHopSamples &&
+            !s_inference_notification_pending;
+        if (should_notify_inference) {
+            s_inference_notification_pending = true;
+        }
 
         if (s_post_trigger_capture_active) {
             size_t remaining = kPostTriggerSamples - s_post_trigger_filled;
@@ -311,7 +320,7 @@ static void capture_task(void *arg)
         }
         xSemaphoreGive(s_audio_mutex);
 
-        if (s_inference_task_handle != NULL) {
+        if (should_notify_inference && s_inference_task_handle != NULL) {
             xTaskNotifyGive(s_inference_task_handle);
         }
 
@@ -447,6 +456,7 @@ static bool snapshot_latest_window(void)
     bool ready = false;
 
     xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    s_inference_notification_pending = false;
     if (s_window_filled >= kInferenceWindowSamples &&
         s_samples_since_inference >= kInferenceHopSamples) {
         memcpy(s_processing_window, s_inference_window, kInferenceWindowSamples * sizeof(int16_t));
@@ -519,6 +529,7 @@ static void inference_task(void *arg)
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!snapshot_latest_window()) {
+            vTaskDelay(1);
             continue;
         }
 
@@ -547,15 +558,18 @@ static void inference_task(void *arg)
             conditioning_metrics.output_peak);
 
         if (!score_above_threshold) {
+            vTaskDelay(1);
             continue;
         }
 
         if (s_positive_streak < kTriggerConsecutiveWindows) {
+            vTaskDelay(1);
             continue;
         }
 
         if ((esp_timer_get_time() - s_last_trigger_time_us) < (int64_t) kRefractoryPeriodMs * 1000LL) {
             ESP_LOGW(TAG, "Trigger suppressed by refractory window");
+            vTaskDelay(1);
             continue;
         }
 
@@ -566,6 +580,7 @@ static void inference_task(void *arg)
         if (!arm_post_trigger_capture()) {
             ESP_LOGW(TAG, "Post-trigger capture already active, suppressing trigger");
             print_status("CLIP_SEND_FAILED");
+            vTaskDelay(1);
             continue;
         }
         if (!wait_for_post_trigger_capture()) {
@@ -574,6 +589,7 @@ static void inference_task(void *arg)
             xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
             s_post_trigger_capture_active = false;
             xSemaphoreGive(s_audio_mutex);
+            vTaskDelay(1);
             continue;
         }
         if (transmit_triggered_clip(s_trigger_sequence, &result)) {
@@ -583,6 +599,7 @@ static void inference_task(void *arg)
             ESP_LOGE(TAG, "Trigger clip %lu failed to upload", (unsigned long) s_trigger_sequence);
             print_status("CLIP_SEND_FAILED");
         }
+        vTaskDelay(1);
     }
 }
 

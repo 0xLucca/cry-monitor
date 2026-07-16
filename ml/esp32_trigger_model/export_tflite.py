@@ -19,7 +19,11 @@ def main():
     config = load_config(args.config)
     datasets = build_datasets(config)
     model = tf.keras.models.load_model(args.model)
-    tflite_paths = export_tflite_models(model, datasets["train_ds"], config["export"])
+    tflite_paths = export_tflite_models(
+        model,
+        datasets["representative_window_ds"],
+        config["export"],
+    )
     header_path = export_c_array_header(
         tflite_paths["int8_tflite_path"],
         Path(config["export"]["output_dir"]) / config["export"]["c_header_name"],

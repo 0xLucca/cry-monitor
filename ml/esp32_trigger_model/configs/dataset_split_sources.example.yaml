@@ -1,0 +1,32 @@
+seed: 20260705
+
+ratios:
+  train: 0.70
+  val: 0.15
+  test: 0.15
+
+audio:
+  sample_rate: 16000
+  mono: true
+  subtype: PCM_16
+
+output_root: ./ml/datasets/esp32_trigger_dataset_training_split_v1
+
+# Each source path should point to a folder that already contains only
+# examples for the declared binary label. The script traverses recursively.
+sources:
+  - name: donateacry_rerecorded
+    label: cry
+    path: /abs/path/to/cry_source_folder_1
+
+  - name: icsd_normalized
+    label: cry
+    path: /abs/path/to/cry_source_folder_2
+
+  - name: esp32_noncry_normalized
+    label: non_cry
+    path: /abs/path/to/noncry_source_folder_1
+
+  - name: esp32_noncry_rerecorded
+    label: non_cry
+    path: /abs/path/to/noncry_source_folder_2

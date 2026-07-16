@@ -1,0 +1,44 @@
+seed: 20260705
+
+ratios:
+  train: 0.70
+  val: 0.15
+  test: 0.15
+
+audio:
+  sample_rate: 16000
+  mono: true
+  subtype: PCM_16
+
+output_root: ./ml/datasets/esp32_trigger_dataset_training_split_v1
+
+# Each source path should point to a folder that already contains only
+# examples for the declared binary label. The script traverses recursively.
+sources:
+  - name: donateacry
+    label: cry
+    path: ./ml/datasets/donateacry-corpus/donateacry_corpus_cleaned_and_updated_data
+
+  - name: donateacry_rerecorded
+    label: cry
+    path: ./ml/datasets/donateacry-corpus-rerecorded-mic
+
+  - name: icsd_cry
+    label: cry
+    path: ./ml/datasets/ICSD/data/audio_binary_split/cry
+
+  - name: icsd_non_cry
+    label: non_cry
+    path: ./ml/datasets/ICSD/data/audio_binary_split/non_cry
+
+  - name: esc-50
+    label: non_cry
+    path: ./ml/datasets/ESC-50
+
+  - name: urban-sound-8k
+    label: non_cry
+    path: ./ml/datasets/UrbanSound8K
+
+  - name: non-cry-rerecorded
+    label: non_cry
+    path: ./ml/datasets/esp32_trigger_dataset_rerecorded_mic_noncry_random_run/non_cry
