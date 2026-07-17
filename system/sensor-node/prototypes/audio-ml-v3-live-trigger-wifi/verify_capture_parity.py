@@ -68,9 +68,11 @@ def main() -> int:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     pcm, sample_rate = read_pcm16_mono(wav_path)
     pre_trigger_samples = int(metadata["pre_trigger_samples"])
-    if sample_rate != 16_000 or pre_trigger_samples != 16_000:
+    inference_window_samples = 16_000
+    if sample_rate != 16_000 or pre_trigger_samples < inference_window_samples:
         raise ValueError(
-            f"Expected 16 kHz and 16000 pre-trigger samples, got {sample_rate} and {pre_trigger_samples}"
+            "Expected 16 kHz and at least one second of pre-trigger audio, "
+            f"got {sample_rate} Hz and {pre_trigger_samples} samples"
         )
     if len(pcm) < pre_trigger_samples:
         raise ValueError(f"Capture has only {len(pcm)} samples")
@@ -78,7 +80,8 @@ def main() -> int:
     artifact_dir = args.artifact_dir.resolve()
     config = yaml.safe_load((artifact_dir / "resolved_config.yaml").read_text(encoding="utf-8"))
     frontend = _build_log_mel_fn(config)
-    audio = pcm[:pre_trigger_samples].astype(np.float32) / np.float32(32768.0)
+    inference_start = pre_trigger_samples - inference_window_samples
+    audio = pcm[inference_start:pre_trigger_samples].astype(np.float32) / np.float32(32768.0)
     features = frontend(tf.convert_to_tensor(audio)).numpy()[np.newaxis, ...]
     host_score, host_quantized = run_int8_model(artifact_dir / "cry_trigger_int8.tflite", features)
     board_score = float(metadata["trigger_score"])
@@ -87,6 +90,9 @@ def main() -> int:
 
     result = {
         "wav_path": str(wav_path),
+        "pre_trigger_samples": pre_trigger_samples,
+        "inference_start_sample": inference_start,
+        "inference_end_sample": pre_trigger_samples,
         "board_score": board_score,
         "host_int8_score": host_score,
         "host_output_int8": host_quantized,

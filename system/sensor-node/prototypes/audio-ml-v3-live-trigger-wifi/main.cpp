@@ -34,8 +34,12 @@ constexpr uint16_t kBitsPerSample = 16;
 constexpr uint16_t kChannelCount = 1;
 constexpr size_t kInferenceWindowSamples = FEATURE_QUANTIZER_INPUT_SAMPLES;
 constexpr size_t kInferenceHopSamples = 4000;
-constexpr size_t kPostTriggerSamples = 16000;
-constexpr size_t kClipSampleCount = kInferenceWindowSamples + kPostTriggerSamples;
+constexpr size_t kPreTriggerSamples = 2 * kSampleRateHz;
+constexpr size_t kPostTriggerSamples = 3 * kSampleRateHz;
+constexpr size_t kClipSampleCount = kPreTriggerSamples + kPostTriggerSamples;
+// Keep one extra second so the inference task can finish before it snapshots
+// the complete pre/post-trigger interval without losing the oldest samples.
+constexpr size_t kHistoryBufferSamples = kClipSampleCount + kSampleRateHz;
 constexpr size_t kCaptureReadBufferSamples = 512;
 constexpr size_t kDmaFrameCount = 256;
 constexpr size_t kCaptureTaskStackBytes = 4096;
@@ -76,15 +80,20 @@ static audio_capture_t s_capture = {};
 static int16_t s_inference_window[kInferenceWindowSamples];
 static int16_t *s_processing_window = nullptr;
 static int16_t *s_snapshot_windows[2] = {nullptr, nullptr};
+static uint64_t s_snapshot_end_samples[2] = {0, 0};
 static int16_t *s_trigger_clip = nullptr;
+static int16_t *s_history_ring = nullptr;
 static int16_t s_capture_read_buffer[kCaptureReadBufferSamples];
 static int8_t s_quantized_input[MODEL_RUNNER_INPUT_ROWS][MODEL_RUNNER_INPUT_COLS];
 static size_t s_window_filled = 0;
 static size_t s_samples_since_inference = 0;
+static uint64_t s_total_samples_captured = 0;
+static uint64_t s_processing_window_end_sample = 0;
 static uint32_t s_trigger_sequence = 0;
 static int64_t s_last_trigger_time_us = 0;
 static int s_positive_streak = 0;
 static volatile int s_active_snapshot_index = -1;
+static portMUX_TYPE s_history_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
 {
@@ -119,9 +128,14 @@ static esp_err_t allocate_runtime_buffers(void)
         kClipSampleCount * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
         "trigger_clip");
+    s_history_ring = (int16_t *) allocate_buffer(
+        kHistoryBufferSamples * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "history_ring");
 
     if (s_processing_window == nullptr || s_snapshot_windows[0] == nullptr ||
-        s_snapshot_windows[1] == nullptr || s_trigger_clip == nullptr) {
+        s_snapshot_windows[1] == nullptr || s_trigger_clip == nullptr ||
+        s_history_ring == nullptr) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -262,6 +276,72 @@ static void slide_window_append(const int16_t *samples, size_t sample_count)
     s_window_filled = kInferenceWindowSamples;
 }
 
+static uint64_t history_append(const int16_t *samples, size_t sample_count)
+{
+    portENTER_CRITICAL(&s_history_mux);
+
+    size_t write_index = (size_t) (s_total_samples_captured % kHistoryBufferSamples);
+    size_t first_count = sample_count;
+    size_t space_to_end = kHistoryBufferSamples - write_index;
+    if (first_count > space_to_end) {
+        first_count = space_to_end;
+    }
+
+    memcpy(&s_history_ring[write_index], samples, first_count * sizeof(int16_t));
+    if (first_count < sample_count) {
+        memcpy(
+            s_history_ring,
+            &samples[first_count],
+            (sample_count - first_count) * sizeof(int16_t));
+    }
+    s_total_samples_captured += sample_count;
+    uint64_t total_samples = s_total_samples_captured;
+
+    portEXIT_CRITICAL(&s_history_mux);
+    return total_samples;
+}
+
+static uint64_t history_total_samples(void)
+{
+    portENTER_CRITICAL(&s_history_mux);
+    uint64_t total_samples = s_total_samples_captured;
+    portEXIT_CRITICAL(&s_history_mux);
+    return total_samples;
+}
+
+static bool history_copy_range(uint64_t start_sample, size_t sample_count, int16_t *destination)
+{
+    bool copied = false;
+
+    portENTER_CRITICAL(&s_history_mux);
+
+    uint64_t end_sample = start_sample + sample_count;
+    uint64_t oldest_sample =
+        s_total_samples_captured > kHistoryBufferSamples
+            ? s_total_samples_captured - kHistoryBufferSamples
+            : 0;
+    if (start_sample >= oldest_sample && end_sample <= s_total_samples_captured) {
+        size_t read_index = (size_t) (start_sample % kHistoryBufferSamples);
+        size_t first_count = sample_count;
+        size_t samples_to_end = kHistoryBufferSamples - read_index;
+        if (first_count > samples_to_end) {
+            first_count = samples_to_end;
+        }
+
+        memcpy(destination, &s_history_ring[read_index], first_count * sizeof(int16_t));
+        if (first_count < sample_count) {
+            memcpy(
+                &destination[first_count],
+                s_history_ring,
+                (sample_count - first_count) * sizeof(int16_t));
+        }
+        copied = true;
+    }
+
+    portEXIT_CRITICAL(&s_history_mux);
+    return copied;
+}
+
 static void capture_task(void *arg)
 {
     (void) arg;
@@ -283,9 +363,11 @@ static void capture_task(void *arg)
         }
 
         slide_window_append(s_capture_read_buffer, samples_read);
+        uint64_t captured_total = history_append(s_capture_read_buffer, samples_read);
         s_samples_since_inference += samples_read;
         should_notify_inference =
             s_window_filled >= kInferenceWindowSamples &&
+            captured_total >= kPreTriggerSamples &&
             s_samples_since_inference >= kInferenceHopSamples;
         if (should_notify_inference) {
             int next_snapshot_index = s_active_snapshot_index == 0 ? 1 : 0;
@@ -293,6 +375,7 @@ static void capture_task(void *arg)
                 s_snapshot_windows[next_snapshot_index],
                 s_inference_window,
                 kInferenceWindowSamples * sizeof(int16_t));
+            s_snapshot_end_samples[next_snapshot_index] = captured_total;
             __sync_synchronize();
             s_active_snapshot_index = next_snapshot_index;
             s_samples_since_inference %= kInferenceHopSamples;
@@ -349,7 +432,7 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
         .channels = kChannelCount,
         .bits_per_sample = kBitsPerSample,
         .sample_count = kClipSampleCount,
-        .pre_trigger_samples = kInferenceWindowSamples,
+        .pre_trigger_samples = kPreTriggerSamples,
         .trigger_score = result->output_score,
         .trigger_threshold = kTriggerThreshold,
         .inference_duration_us = (uint32_t) result->duration_us,
@@ -436,33 +519,31 @@ static bool snapshot_latest_window(void)
         s_processing_window,
         s_snapshot_windows[snapshot_index],
         kInferenceWindowSamples * sizeof(int16_t));
+    s_processing_window_end_sample = s_snapshot_end_samples[snapshot_index];
     return true;
 }
 
-static bool arm_post_trigger_capture(void)
+static bool capture_trigger_interval(uint64_t inference_window_end_sample)
 {
-    // The inference snapshot is immutable until this task returns to the main
-    // loop, so it is safe to preserve it without blocking the capture task.
-    memcpy(s_trigger_clip, s_processing_window, kInferenceWindowSamples * sizeof(int16_t));
-    return true;
-}
-
-static bool wait_for_post_trigger_capture(void)
-{
-    // Capture continues independently. After one second, the live inference
-    // ring contains the one-second interval following the trigger.
-    vTaskDelay(pdMS_TO_TICKS((kPostTriggerSamples * 1000U) / kSampleRateHz));
-
-    int snapshot_index = s_active_snapshot_index;
-    if (snapshot_index < 0) {
+    if (inference_window_end_sample < kPreTriggerSamples) {
         return false;
     }
-    __sync_synchronize();
-    memcpy(
-        &s_trigger_clip[kInferenceWindowSamples],
-        s_snapshot_windows[snapshot_index],
-        kPostTriggerSamples * sizeof(int16_t));
-    return true;
+
+    uint64_t required_end_sample = inference_window_end_sample + kPostTriggerSamples;
+    int64_t deadline_us = esp_timer_get_time() +
+        ((int64_t) kPostTriggerSamples * 1000000LL / kSampleRateHz) + 1000000LL;
+
+    while (history_total_samples() < required_end_sample) {
+        if (esp_timer_get_time() >= deadline_us) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    return history_copy_range(
+        inference_window_end_sample - kPreTriggerSamples,
+        kClipSampleCount,
+        s_trigger_clip);
 }
 
 static void inference_task(void *arg)
@@ -549,16 +630,14 @@ static void inference_task(void *arg)
         s_last_trigger_time_us = esp_timer_get_time();
         s_positive_streak = 0;
         print_status("TRIGGERED");
-        ESP_LOGI(TAG, "Arming post-trigger capture for sequence %lu", (unsigned long) s_trigger_sequence);
-        if (!arm_post_trigger_capture()) {
-            ESP_LOGW(TAG, "Post-trigger capture already active, suppressing trigger");
-            print_status("CLIP_SEND_FAILED");
-            vTaskDelay(1);
-            continue;
-        }
-        ESP_LOGI(TAG, "Post-trigger capture armed for sequence %lu", (unsigned long) s_trigger_sequence);
-        if (!wait_for_post_trigger_capture()) {
-            ESP_LOGE(TAG, "Timed out waiting for post-trigger capture");
+        ESP_LOGI(
+            TAG,
+            "Collecting trigger interval for sequence %lu pre_samples=%u post_samples=%u",
+            (unsigned long) s_trigger_sequence,
+            (unsigned) kPreTriggerSamples,
+            (unsigned) kPostTriggerSamples);
+        if (!capture_trigger_interval(s_processing_window_end_sample)) {
+            ESP_LOGE(TAG, "Failed to collect contiguous trigger interval");
             print_status("CLIP_SEND_FAILED");
             vTaskDelay(1);
             continue;
