@@ -7,3 +7,7 @@ Use Python 3.11 in a virtual environment. Supply the training audio separately a
 From `ml/esp32_trigger_model`, install `requirements.txt`. Configure the dataset path and output directory in a local copy of a YAML file from `configs/`. Train with `python train.py --config /path/to/config.yaml`. Export the saved Keras model with `python export_tflite.py --config /path/to/config.yaml --model /path/to/model.keras`.
 
 For the final trigger, prepare source-disjoint splits with `build_fixed_dataset.py`. Use `mine_hard_negatives.py` and `build_hard_negative_dataset.py` to prepare the fine-tuning set. The V2 and V3 notebooks show the sequence, including representative samples for int8 calibration. The firmware embeds the V3 export.
+
+## Raspberry Pi detector
+
+From `ml/raspberry_detection_model`, install `requirements-colab.txt` and obtain the EfficientAT source and pretrained weights specified by the training notebook. Use the dataset preparation script for the selected configuration. Run `python train_efficientat_detector.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. The `raspberry_pi/` directory contains the ONNX Runtime inference entry point and its runtime requirements.

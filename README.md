@@ -1,6 +1,6 @@
 # Cry Monitor
 
-The sensor captures microphone audio over I²S. Build the firmware with PlatformIO and the Espressif ESP-IDF framework.
+An ESP32-S3 monitors an I²S microphone for candidate cries. A Raspberry Pi runs the second-stage detector on the audio. Build the firmware with PlatformIO and the Espressif ESP-IDF framework.
 
 ```sh
 cd system/sensor-node

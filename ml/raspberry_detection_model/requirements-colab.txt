@@ -1,0 +1,9 @@
+numpy>=1.26,<3
+pandas>=2.2,<3.1
+scikit-learn>=1.5,<2
+scipy>=1.12,<2
+soundfile>=0.12,<1
+tqdm>=4.66,<5
+onnx>=1.16,<2
+onnxruntime>=1.18,<2
+onnxscript>=0.1,<1
