@@ -1,0 +1,5 @@
+tensorflow-hub==0.16.1
+tf-keras>=2.18,<2.19
+pandas>=2.2,<3.1
+scikit-learn>=1.5,<2
+soundfile>=0.12,<1

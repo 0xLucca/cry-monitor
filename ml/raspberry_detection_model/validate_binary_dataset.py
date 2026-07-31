@@ -15,7 +15,8 @@ from typing import Any
 import soundfile as sf
 
 EXPECTED_SAMPLE_RATE = 16_000
-EXPECTED_FRAMES = 80_000
+STRONG_FRAME_COUNTS = {32_000, 80_000}
+WEAK_FRAME_COUNTS = {80_000}
 REQUIRED_FIELDS = {
     "example_id",
     "audio_path",
@@ -129,17 +130,10 @@ def validate(
             valid_start = float(record["valid_start_s"])
             valid_duration = float(record["valid_duration_s"])
             sample_weight = float(record["sample_weight"])
-            require(
-                0.0 <= valid_start < 5.0, f"{prefix}: invalid valid_start_s", errors
-            )
+            require(valid_start >= 0.0, f"{prefix}: invalid valid_start_s", errors)
             require(
                 0.0 < valid_duration <= 5.0,
                 f"{prefix}: invalid valid_duration_s",
-                errors,
-            )
-            require(
-                valid_start + valid_duration <= 5.000001,
-                f"{prefix}: valid region exceeds five seconds",
                 errors,
             )
             require(
@@ -172,8 +166,21 @@ def validate(
         )
         require(info.channels == 1, f"{prefix}: audio is not mono", errors)
         require(
-            info.frames == EXPECTED_FRAMES,
-            f"{prefix}: audio is not five seconds",
+            (
+                info.frames in STRONG_FRAME_COUNTS
+                if annotation == "strong_window"
+                else info.frames in WEAK_FRAME_COUNTS
+            ),
+            (
+                f"{prefix}: invalid frame count {info.frames} for "
+                f"{annotation}"
+            ),
+            errors,
+        )
+        require(
+            valid_start + valid_duration
+            <= info.frames / EXPECTED_SAMPLE_RATE + 1e-6,
+            f"{prefix}: valid region exceeds audio duration",
             errors,
         )
         require(info.subtype == "PCM_16", f"{prefix}: audio is not PCM16", errors)

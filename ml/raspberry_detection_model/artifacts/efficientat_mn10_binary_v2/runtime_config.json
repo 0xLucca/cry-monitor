@@ -1,0 +1,10 @@
+{
+  "model_file": "efficientat_mn10_cry_instance.onnx",
+  "model_sha256": "d6e6db5daaf3ca87ca77435a5a1cc59b5a84c6ec9c5f4eef7a59696322795495",
+  "thresholds": {
+    "conservative": 0.5,
+    "balanced": 0.18269042670726776,
+    "high_sensitivity": 0.035304587334394455,
+    "maximum_sensitivity": 0.007654128130525351
+  }
+}

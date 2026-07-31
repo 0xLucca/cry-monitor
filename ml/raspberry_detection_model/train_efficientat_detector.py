@@ -567,9 +567,12 @@ def make_loader(
     shuffle = training
     generator = torch.Generator().manual_seed(seed)
     if training and config["training"]["use_source_balanced_sampler"]:
+        requested_samples = int(
+            config["training"].get("samples_per_epoch", len(bags))
+        )
         sampler = WeightedRandomSampler(
             source_balanced_weights(bags),
-            num_samples=len(bags),
+            num_samples=requested_samples,
             replacement=True,
             generator=generator,
         )

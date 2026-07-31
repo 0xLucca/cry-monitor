@@ -66,8 +66,9 @@ def main() -> int:
     wav_path = (args.wav or latest_capture(PROTOTYPE_DIR / "captures")).resolve()
     metadata_path = wav_path.with_suffix(".json")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    esp32_metadata = metadata.get("esp32", metadata)
     pcm, sample_rate = read_pcm16_mono(wav_path)
-    pre_trigger_samples = int(metadata["pre_trigger_samples"])
+    pre_trigger_samples = int(esp32_metadata["pre_trigger_samples"])
     inference_window_samples = 16_000
     if sample_rate != 16_000 or pre_trigger_samples < inference_window_samples:
         raise ValueError(
@@ -84,7 +85,12 @@ def main() -> int:
     audio = pcm[inference_start:pre_trigger_samples].astype(np.float32) / np.float32(32768.0)
     features = frontend(tf.convert_to_tensor(audio)).numpy()[np.newaxis, ...]
     host_score, host_quantized = run_int8_model(artifact_dir / "cry_trigger_int8.tflite", features)
-    board_score = float(metadata["trigger_score"])
+    board_score = float(
+        esp32_metadata.get(
+            "esp32_trigger_score",
+            esp32_metadata.get("trigger_score"),
+        )
+    )
     absolute_error = abs(host_score - board_score)
     passed = absolute_error <= args.tolerance
 

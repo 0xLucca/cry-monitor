@@ -61,14 +61,23 @@ def main() -> None:
     parser.add_argument(
         "--dataset-root",
         type=Path,
-        default=model_root / "generated" / "raspberry_binary_v1",
+        default=model_root / "generated" / "raspberry_binary_v2",
     )
     parser.add_argument(
         "--artifact-root",
         type=Path,
-        default=model_root / "artifacts" / "efficientat_mn10_binary_v1",
+        default=model_root / "artifacts" / "efficientat_mn10_binary_v2",
     )
-    parser.add_argument("--tolerance", type=float, default=3e-5)
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=1e-4,
+        help=(
+            "Maximum cross-runtime score difference. The default permits "
+            "minor floating-point frontend variation while decision parity "
+            "is still required at every operating threshold."
+        ),
+    )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
         "--output",
@@ -99,6 +108,8 @@ def main() -> None:
         threads=args.threads,
         verify_model=True,
     )
+    silence = np.zeros(5 * SOURCE_SAMPLE_RATE, dtype=np.float32)
+    self_test_silence_score = float(detector.score(silence)["score"])
     differences: list[float] = []
     decision_mismatches = {mode: 0 for mode in THRESHOLDS}
     largest: list[dict[str, Any]] = []
@@ -136,6 +147,7 @@ def main() -> None:
         "maximum_absolute_error": max(differences),
         "mean_absolute_error": float(np.mean(differences)),
         "decision_mismatches": decision_mismatches,
+        "self_test_silence_score": self_test_silence_score,
         "tolerance": args.tolerance,
         "largest_differences": largest[:10],
     }

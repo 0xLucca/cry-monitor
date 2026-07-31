@@ -35,15 +35,33 @@ HOP_LENGTH = 320
 N_MELS = 128
 MEL_MIN_HZ = 0.0
 MEL_MAX_HZ = 15_000.0
-EXPECTED_MODEL_SHA256 = (
-    "92f887f4f209c6893187ee34c13a3ee98298efd8acb9be42674ce281c8381b42"
+FALLBACK_MODEL_SHA256 = (
+    "d6e6db5daaf3ca87ca77435a5a1cc59b5a84c6ec9c5f4eef7a59696322795495"
 )
-EXPECTED_SILENCE_SCORE = 0.00030490756034851074
-THRESHOLDS = {
+FALLBACK_SILENCE_SCORE = 0.0
+FALLBACK_THRESHOLDS = {
     "conservative": 0.5,
-    "balanced": 0.10498060286045074,
-    "high_sensitivity": 0.029404833912849426,
-    "maximum_sensitivity": 0.013510109856724739,
+    "balanced": 0.18269042670726776,
+    "high_sensitivity": 0.035304587334394455,
+    "maximum_sensitivity": 0.007654128130525351,
+}
+RUNTIME_CONFIG_PATH = Path(__file__).resolve().with_name("runtime_config.json")
+RUNTIME_CONFIG = (
+    json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+    if RUNTIME_CONFIG_PATH.is_file()
+    else {}
+)
+EXPECTED_MODEL_SHA256 = RUNTIME_CONFIG.get("model_sha256", FALLBACK_MODEL_SHA256)
+EXPECTED_SILENCE_SCORE = float(
+    RUNTIME_CONFIG.get("runtime_parity", {}).get(
+        "self_test_silence_score", FALLBACK_SILENCE_SCORE
+    )
+)
+THRESHOLDS = {
+    name: float(value)
+    for name, value in RUNTIME_CONFIG.get(
+        "thresholds", FALLBACK_THRESHOLDS
+    ).items()
 }
 PACKAGED_MODEL = (
     Path(__file__).resolve().with_name("efficientat_mn10_cry_instance.onnx")
@@ -51,7 +69,7 @@ PACKAGED_MODEL = (
 REPOSITORY_MODEL = (
     Path(__file__).resolve().parents[1]
     / "artifacts"
-    / "efficientat_mn10_binary_v1"
+    / "efficientat_mn10_binary_v2"
     / "efficientat_mn10_cry_instance.onnx"
 )
 DEFAULT_MODEL = PACKAGED_MODEL if PACKAGED_MODEL.is_file() else REPOSITORY_MODEL
