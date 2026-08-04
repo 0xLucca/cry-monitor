@@ -1,0 +1,11 @@
+{
+  "labels": [
+    "belly_pain",
+    "burping",
+    "discomfort",
+    "hungry",
+    "tired"
+  ],
+  "temperature": 1.2928508770540517,
+  "abstention_threshold": 0.5158468769125338
+}

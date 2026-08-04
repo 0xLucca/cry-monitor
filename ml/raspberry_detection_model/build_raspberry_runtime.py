@@ -12,6 +12,8 @@ from pathlib import Path
 
 MODEL_ROOT = Path(__file__).resolve().parent
 MODEL_NAME = "efficientat_mn10_cry_instance.onnx"
+CLASSIFICATION_ROOT = MODEL_ROOT.parent / "raspberry_classification_model"
+TYPE_NAME = "efficientat_mn10_cry_type_instance.onnx"
 
 
 def digest(path: Path) -> str:
@@ -51,6 +53,8 @@ def main() -> None:
     parser.add_argument("--artifact-root", type=Path, default=MODEL_ROOT / "artifacts" / "efficientat_mn10_binary_v2")
     parser.add_argument("--output-root", type=Path, default=MODEL_ROOT / "uploads")
     parser.add_argument("--package-name", help="Name of the ZIP archive and its top-level directory.")
+    parser.add_argument("--type-artifact-root", type=Path, default=CLASSIFICATION_ROOT / "artifacts" / "efficientat_mn10_type_v1")
+    parser.add_argument("--type-abstention-threshold", type=float, default=None)
     args = parser.parse_args()
     version = args.artifact_root.name.rsplit("_", maxsplit=1)[-1]
     name = args.package_name or f"raspberry_cry_pipeline_runtime_{version}"
@@ -60,6 +64,24 @@ def main() -> None:
     for path in sorted((MODEL_ROOT / "raspberry_pi").glob("*.py")):
         files[path.name] = path
     files["requirements.txt"] = MODEL_ROOT / "raspberry_pi" / "requirements.txt"
+    candidates = sorted(args.type_artifact_root.glob("*_instance.onnx"))
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one classifier model in {args.type_artifact_root}")
+    type_model = candidates[0]
+    label_map = json.loads((args.type_artifact_root / "label_map.json").read_text())
+    threshold = args.type_abstention_threshold
+    if threshold is None:
+        threshold = float(label_map["abstention_threshold"])
+    if not 0.0 <= threshold <= 1.0:
+        parser.error("--type-abstention-threshold must be between zero and one")
+    label_map["abstention_threshold"] = threshold
+    config.update(
+        type_model_file=TYPE_NAME,
+        type_model_sha256=digest(type_model),
+        type_abstention_threshold=threshold,
+    )
+    files[TYPE_NAME] = type_model
+    files["run_cry_type_classifier.py"] = CLASSIFICATION_ROOT / "raspberry_pi" / "run_cry_type_classifier.py"
     args.output_root.mkdir(exist_ok=True, parents=True)
     archive_path = args.output_root / f"{name}.zip"
     with tempfile.TemporaryDirectory(dir=args.output_root) as temporary:
@@ -68,6 +90,7 @@ def main() -> None:
             for filename, path in files.items():
                 archive.write(path, f"{name}/{filename}")
             archive.writestr(f"{name}/runtime_config.json", json.dumps(config, indent=2) + "\n")
+            archive.writestr(f"{name}/cry_type_label_map.json", json.dumps(label_map, indent=2) + "\n")
         (staging / "runtime.zip").replace(archive_path)
     manifest = {
         "archive": str(archive_path.resolve()),
@@ -75,6 +98,7 @@ def main() -> None:
         "sha256": digest(archive_path),
         "model_sha256": config["model_sha256"],
     }
+    manifest["type_model_sha256"] = config["type_model_sha256"]
     (args.output_root / f"raspberry_runtime_upload_{version}.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(archive_path)
 

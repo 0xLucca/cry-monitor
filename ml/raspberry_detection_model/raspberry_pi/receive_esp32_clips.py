@@ -24,6 +24,20 @@ from run_cry_detector import (
     CryDetector,
 )
 
+CLASSIFIER_RUNTIME = (
+    Path(__file__).resolve().parents[2]
+    / "raspberry_classification_model"
+    / "raspberry_pi"
+)
+if CLASSIFIER_RUNTIME.is_dir() and str(CLASSIFIER_RUNTIME) not in sys.path:
+    sys.path.insert(0, str(CLASSIFIER_RUNTIME))
+
+from run_cry_type_classifier import (  # noqa: E402
+    DEFAULT_LABEL_MAP as DEFAULT_TYPE_LABEL_MAP,
+    DEFAULT_MODEL as DEFAULT_TYPE_MODEL,
+    CryTypeClassifier,
+)
+
 PCM1_HEADER_FORMAT = "<4sIHHI"
 PCM1_HEADER_SIZE = struct.calcsize(PCM1_HEADER_FORMAT)
 PCM2_HEADER_FORMAT = "<4sIHHIIffII"
@@ -136,6 +150,7 @@ def output_stem(metadata: dict[str, Any], received_at: datetime) -> str:
 def classify_clip(
     *,
     detector: CryDetector,
+    type_classifier: CryTypeClassifier | None,
     client_address: tuple[str, int],
     esp32_metadata: dict[str, Any],
     payload: bytes,
@@ -153,6 +168,11 @@ def classify_clip(
 
     waveform = pcm16_to_float32(payload)
     result = detector.score(waveform)
+    type_result = (
+        type_classifier.classify(waveform)
+        if result["cry_detected"] and type_classifier is not None
+        else None
+    )
     record = {
         "received_at_utc": received_at.isoformat(),
         "client": {"host": client_address[0], "port": client_address[1]},
@@ -161,6 +181,7 @@ def classify_clip(
         "model_sha256": detector.model_sha256,
         "esp32": esp32_metadata,
         "raspberry_detector": result,
+        "cry_type_classifier": type_result,
     }
     metadata_path.write_text(
         json.dumps(record, indent=2, sort_keys=True) + "\n",
@@ -197,6 +218,23 @@ def display_event(record: dict[str, Any]) -> None:
         for item in result["instance_scores"]
     )
     print(f"  instances {scores}", flush=True)
+    type_result = record["cry_type_classifier"]
+    if type_result is not None:
+        print(
+            f"  cry_type label={type_result['label']} "
+            f"candidate={type_result['candidate_label']} "
+            f"confidence={type_result['confidence']:.4f} "
+            f"accepted={type_result['accepted']} "
+            f"latency={type_result['total_ms']:.1f}ms",
+            flush=True,
+        )
+        probabilities = " ".join(
+            f"{label}={probability:.3f}"
+            for label, probability in type_result["probabilities"].items()
+        )
+        print(f"  type_probabilities {probabilities}", flush=True)
+    else:
+        print("  cry_type skipped (binary detector did not confirm cry)", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -204,6 +242,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=3333)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--type-model", type=Path, default=DEFAULT_TYPE_MODEL)
+    parser.add_argument(
+        "--type-label-map",
+        type=Path,
+        default=DEFAULT_TYPE_LABEL_MAP,
+    )
+    parser.add_argument(
+        "--disable-type-classifier",
+        action="store_true",
+        help="Run only binary detection and skip informational cry-type inference.",
+    )
     parser.add_argument(
         "--sensitivity",
         choices=sorted(THRESHOLDS),
@@ -258,12 +307,27 @@ def main() -> int:
         threads=args.threads,
         verify_model=not args.allow_unverified_model,
     )
+    type_classifier = None
+    if not args.disable_type_classifier:
+        type_classifier = CryTypeClassifier(
+            args.type_model.resolve(),
+            args.type_label_map.resolve(),
+            threads=args.threads,
+            verify_model=not args.allow_unverified_model,
+        )
     print(
         f"EfficientAT ready model={detector.model_path} "
         f"sha256={detector.model_sha256} "
         f"sensitivity={args.sensitivity} threshold={threshold:.9f}",
         flush=True,
     )
+    if type_classifier is not None:
+        print(
+            f"Cry-type classifier ready model={type_classifier.model_path} "
+            f"sha256={type_classifier.model_sha256} "
+            f"abstention_threshold={type_classifier.abstention_threshold:.9f}",
+            flush=True,
+        )
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -284,6 +348,7 @@ def main() -> int:
                     esp32_metadata, payload = receive_clip(connection)
                     record = classify_clip(
                         detector=detector,
+                        type_classifier=type_classifier,
                         client_address=client_address,
                         esp32_metadata=esp32_metadata,
                         payload=payload,

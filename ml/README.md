@@ -11,3 +11,7 @@ For the final trigger, prepare source-disjoint splits with `build_fixed_dataset.
 ## Raspberry Pi detector
 
 From `ml/raspberry_detection_model`, install `requirements-colab.txt` and obtain the EfficientAT source and pretrained weights specified by the training notebook. Use the dataset preparation script for the selected configuration. Run `python train_efficientat_detector.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. The `raspberry_pi/` directory contains the ONNX Runtime inference entry point and its runtime requirements.
+
+## Cry-type classifier
+
+From `ml/raspberry_classification_model`, install `requirements-efficientat-colab.txt`. Supply labeled audio, build the split manifests with the matching `prepare_cry_type_*.py` script, and run `python train_efficientat_type_classifier.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. Pass the matching JSON file from `configs/` to each trainer. The runtime label map fixes the output class order.
