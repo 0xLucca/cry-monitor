@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <netdb.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "esp_check.h"
@@ -48,6 +50,8 @@ constexpr size_t kInferenceTaskStackBytes = 12288;
 constexpr TickType_t kAudioReadTimeoutTicks = pdMS_TO_TICKS(1000);
 constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
+constexpr int kTriggerSocketTimeoutSeconds = 5;
+constexpr int kTriggerConnectTimeoutSeconds = 3;
 constexpr int kRefractoryPeriodMs = 4000;
 constexpr float kTriggerThreshold = MODEL_RUNNER_RECOMMENDED_THRESHOLD;
 constexpr float kMinimumWindowRms = 0.0002f;
@@ -311,35 +315,46 @@ static uint64_t history_total_samples(void)
 
 static bool history_copy_range(uint64_t start_sample, size_t sample_count, int16_t *destination)
 {
-    bool copied = false;
+    constexpr size_t kCopyChunkSamples = 512;
+    size_t copied_samples = 0;
 
-    portENTER_CRITICAL(&s_history_mux);
-
-    uint64_t end_sample = start_sample + sample_count;
-    uint64_t oldest_sample =
-        s_total_samples_captured > kHistoryBufferSamples
-            ? s_total_samples_captured - kHistoryBufferSamples
-            : 0;
-    if (start_sample >= oldest_sample && end_sample <= s_total_samples_captured) {
-        size_t read_index = (size_t) (start_sample % kHistoryBufferSamples);
-        size_t first_count = sample_count;
-        size_t samples_to_end = kHistoryBufferSamples - read_index;
-        if (first_count > samples_to_end) {
-            first_count = samples_to_end;
+    while (copied_samples < sample_count) {
+        size_t chunk_samples = sample_count - copied_samples;
+        if (chunk_samples > kCopyChunkSamples) {
+            chunk_samples = kCopyChunkSamples;
         }
 
-        memcpy(destination, &s_history_ring[read_index], first_count * sizeof(int16_t));
-        if (first_count < sample_count) {
+        uint64_t chunk_start = start_sample + copied_samples;
+        bool chunk_available = false;
+
+        portENTER_CRITICAL(&s_history_mux);
+        uint64_t oldest_sample =
+            s_total_samples_captured > kHistoryBufferSamples
+                ? s_total_samples_captured - kHistoryBufferSamples
+                : 0;
+        uint64_t chunk_end = chunk_start + chunk_samples;
+        if (chunk_start >= oldest_sample && chunk_end <= s_total_samples_captured) {
+            size_t read_index = (size_t) (chunk_start % kHistoryBufferSamples);
+            size_t contiguous_samples = kHistoryBufferSamples - read_index;
+            if (chunk_samples > contiguous_samples) {
+                chunk_samples = contiguous_samples;
+            }
             memcpy(
-                &destination[first_count],
-                s_history_ring,
-                (sample_count - first_count) * sizeof(int16_t));
+                &destination[copied_samples],
+                &s_history_ring[read_index],
+                chunk_samples * sizeof(int16_t));
+            chunk_available = true;
         }
-        copied = true;
+        portEXIT_CRITICAL(&s_history_mux);
+
+        if (!chunk_available) {
+            return false;
+        }
+        copied_samples += chunk_samples;
+        taskYIELD();
     }
 
-    portEXIT_CRITICAL(&s_history_mux);
-    return copied;
+    return true;
 }
 
 static void capture_task(void *arg)
@@ -410,7 +425,47 @@ static int connect_to_receiver(void)
             continue;
         }
 
-        if (connect(sock, candidate->ai_addr, candidate->ai_addrlen) == 0) {
+        int original_flags = fcntl(sock, F_GETFL, 0);
+        if (original_flags < 0 || fcntl(sock, F_SETFL, original_flags | O_NONBLOCK) < 0) {
+            ESP_LOGW(TAG, "Failed to configure nonblocking connect: errno=%d", errno);
+            close(sock);
+            sock = -1;
+            continue;
+        }
+
+        int connect_result = connect(sock, candidate->ai_addr, candidate->ai_addrlen);
+        if (connect_result < 0 && errno == EINPROGRESS) {
+            fd_set write_fds;
+            FD_ZERO(&write_fds);
+            FD_SET(sock, &write_fds);
+            struct timeval timeout = {
+                .tv_sec = kTriggerConnectTimeoutSeconds,
+                .tv_usec = 0,
+            };
+            connect_result = select(sock + 1, NULL, &write_fds, NULL, &timeout);
+            if (connect_result > 0) {
+                int socket_error = 0;
+                socklen_t error_length = sizeof(socket_error);
+                if (getsockopt(
+                        sock,
+                        SOL_SOCKET,
+                        SO_ERROR,
+                        &socket_error,
+                        &error_length) != 0 ||
+                    socket_error != 0) {
+                    errno = socket_error != 0 ? socket_error : errno;
+                    connect_result = -1;
+                } else {
+                    connect_result = 0;
+                }
+            } else {
+                errno = connect_result == 0 ? ETIMEDOUT : errno;
+                connect_result = -1;
+            }
+        }
+
+        if (connect_result == 0) {
+            fcntl(sock, F_SETFL, original_flags);
             freeaddrinfo(address_info);
             return sock;
         }
@@ -452,6 +507,19 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
         if (sock < 0) {
             vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
             continue;
+        }
+
+        struct timeval socket_timeout = {
+            .tv_sec = kTriggerSocketTimeoutSeconds,
+            .tv_usec = 0,
+        };
+        if (setsockopt(
+                sock,
+                SOL_SOCKET,
+                SO_SNDTIMEO,
+                &socket_timeout,
+                sizeof(socket_timeout)) != 0) {
+            ESP_LOGW(TAG, "Failed to configure upload timeout: errno=%d", errno);
         }
 
         ESP_LOGI(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import socket
 import struct
@@ -22,6 +23,11 @@ from run_cry_detector import (
     SOURCE_SAMPLE_RATE,
     THRESHOLDS,
     CryDetector,
+)
+from cry_event_service import (
+    EventStore,
+    MqttOutboxWorker,
+    mqtt_credentials_from_environment,
 )
 
 CLASSIFIER_RUNTIME = (
@@ -279,11 +285,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--allow-unverified-model", action="store_true")
     parser.add_argument("--socket-timeout", type=float, default=15.0)
+    parser.add_argument(
+        "--disable-event-service",
+        action="store_true",
+        help="Disable episode persistence and MQTT publication for diagnostics.",
+    )
+    parser.add_argument(
+        "--event-db",
+        type=Path,
+        default=Path("/var/lib/cry-monitor/events.sqlite3"),
+    )
+    parser.add_argument("--episode-gap-seconds", type=float, default=15.0)
+    parser.add_argument("--mqtt-host", default="127.0.0.1")
+    parser.add_argument("--mqtt-port", type=int, default=1883)
+    parser.add_argument("--room-id", default="nursery")
+    parser.add_argument("--sensor-node", default="nursery-esp32-01")
+    parser.add_argument("--processing-node", default="raspberry-pi-01")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     threshold = (
         float(args.threshold)
         if args.threshold is not None
@@ -329,47 +355,95 @@ def main() -> int:
             flush=True,
         )
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((args.host, args.port))
-        server.listen(4)
+    event_store = None
+    mqtt_worker = None
+    if not args.disable_event_service:
+        if args.episode_gap_seconds <= 0:
+            raise SystemExit("Episode gap must be greater than zero")
+        mqtt_username, mqtt_password = mqtt_credentials_from_environment()
+        event_store = EventStore(
+            args.event_db.resolve(),
+            episode_gap_seconds=args.episode_gap_seconds,
+            room_id=args.room_id,
+            sensor_node=args.sensor_node,
+            processing_node=args.processing_node,
+        )
+        mqtt_worker = MqttOutboxWorker(
+            event_store,
+            host=args.mqtt_host,
+            port=args.mqtt_port,
+            username=mqtt_username,
+            password=mqtt_password,
+            processing_node=args.processing_node,
+        )
+        mqtt_worker.start()
         print(
-            f"Listening for ESP32 clips on {args.host}:{args.port}; "
-            f"captures={output_dir}; events={event_log_path}",
+            f"Cry-event service ready database={event_store.database_path} "
+            f"episode_gap={args.episode_gap_seconds:.1f}s "
+            f"mqtt={args.mqtt_host}:{args.mqtt_port}",
             flush=True,
         )
 
-        while True:
-            connection, client_address = server.accept()
-            started = time.perf_counter()
-            with connection:
-                connection.settimeout(args.socket_timeout)
-                try:
-                    esp32_metadata, payload = receive_clip(connection)
-                    record = classify_clip(
-                        detector=detector,
-                        type_classifier=type_classifier,
-                        client_address=client_address,
-                        esp32_metadata=esp32_metadata,
-                        payload=payload,
-                        output_dir=output_dir,
-                        event_log_path=event_log_path,
-                        save_audio=not args.no_save_audio,
-                    )
-                    display_event(record)
-                    print(
-                        f"  receive_to_log={(time.perf_counter() - started) * 1000.0:.1f}ms",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(
-                        f"Failed clip from {client_address[0]}:{client_address[1]}: "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            if args.once:
-                break
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind((args.host, args.port))
+            server.listen(4)
+            print(
+                f"Listening for ESP32 clips on {args.host}:{args.port}; "
+                f"captures={output_dir}; events={event_log_path}",
+                flush=True,
+            )
+
+            while True:
+                connection, client_address = server.accept()
+                started = time.perf_counter()
+                with connection:
+                    connection.settimeout(args.socket_timeout)
+                    try:
+                        esp32_metadata, payload = receive_clip(connection)
+                        record = classify_clip(
+                            detector=detector,
+                            type_classifier=type_classifier,
+                            client_address=client_address,
+                            esp32_metadata=esp32_metadata,
+                            payload=payload,
+                            output_dir=output_dir,
+                            event_log_path=event_log_path,
+                            save_audio=not args.no_save_audio,
+                        )
+                        display_event(record)
+                        if event_store is not None:
+                            transition = event_store.handle_inference(record)
+                            if transition is None:
+                                print("  event_service rejected_candidate", flush=True)
+                            else:
+                                print(
+                                    "  event_service "
+                                    f"event_id={transition['event_id']} "
+                                    f"state={transition['state']} "
+                                    f"revision={transition['revision']}",
+                                    flush=True,
+                                )
+                        print(
+                            "  receive_to_log="
+                            f"{(time.perf_counter() - started) * 1000.0:.1f}ms",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"Failed clip from {client_address[0]}:"
+                            f"{client_address[1]}: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                if args.once:
+                    break
+    finally:
+        if mqtt_worker is not None:
+            mqtt_worker.stop()
+        if event_store is not None:
+            event_store.close()
 
     return 0
 

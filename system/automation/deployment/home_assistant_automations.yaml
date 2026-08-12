@@ -1,0 +1,59 @@
+- id: cry_monitor_local_notification
+  alias: Cry monitor - local caregiver notification
+  description: Notify both local caregivers once for each confirmed cry episode.
+  mode: queued
+  max: 10
+  trigger:
+    - platform: mqtt
+      topic: nursery/v1/notifications/pending/+
+  condition:
+    - condition: template
+      value_template: >-
+        {% set payload = trigger.payload_json | default({}) %}
+        {{ payload.get('state') == 'confirmed'
+           and payload.get('schema_version') == 1
+           and payload.get('revision') == 1 }}
+  action:
+    - variables:
+        event: "{{ trigger.payload_json }}"
+        accepted_type: >-
+          {{ event.cry_type.accepted | default(false) }}
+        type_label: >-
+          {{ event.cry_type.label | default('unknown') | replace('_', ' ') }}
+        type_confidence: >-
+          {{ (event.cry_type.confidence | default(0) | float * 100) | round(0) }}
+    - action: notify.mobile_app_iphone_de_luca
+      data:
+        title: Cry detected
+        message: >-
+          {% if accepted_type %}
+          A cry was confirmed. Possible context: {{ type_label }}
+          ({{ type_confidence }}% confidence, informational only).
+          {% else %}
+          A cry was confirmed. The context classifier abstained.
+          {% endif %}
+        data:
+          tag: "{{ event.event_id }}"
+          push:
+            interruption-level: time-sensitive
+    - action: notify.mobile_app_iphone_de_emanuel
+      data:
+        title: Cry detected
+        message: >-
+          {% if accepted_type %}
+          A cry was confirmed. Possible context: {{ type_label }}
+          ({{ type_confidence }}% confidence, informational only).
+          {% else %}
+          A cry was confirmed. The context classifier abstained.
+          {% endif %}
+        data:
+          tag: "{{ event.event_id }}"
+          push:
+            interruption-level: time-sensitive
+    - action: mqtt.publish
+      data:
+        topic: "nursery/v1/notifications/ack/{{ event.event_id }}"
+        payload: >-
+          {"schema_version":1,"event_id":"{{ event.event_id }}","status":"delivered"}
+        qos: 1
+        retain: true

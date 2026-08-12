@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Durable cry-episode grouping and MQTT publication for the Pi receiver."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+LOGGER = logging.getLogger("cry_event_service")
+EVENT_TOPIC = "nursery/v1/cry/events"
+STATE_TOPIC = "nursery/v1/cry/state"
+AVAILABILITY_TOPIC = "nursery/v1/system/raspberry-pi-01/availability"
+NOTIFICATION_PENDING_PREFIX = "nursery/v1/notifications/pending"
+NOTIFICATION_ACK_PREFIX = "nursery/v1/notifications/ack"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def json_text(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def file_sha256(path: str | None) -> str | None:
+    if not path:
+        return None
+    source = Path(path)
+    if not source.is_file():
+        return None
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class EventStore:
+    """SQLite-backed event lifecycle and transactional MQTT outbox."""
+
+    def __init__(
+        self,
+        database_path: Path,
+        *,
+        episode_gap_seconds: float = 15.0,
+        room_id: str = "nursery",
+        sensor_node: str = "nursery-esp32-01",
+        processing_node: str = "raspberry-pi-01",
+    ) -> None:
+        self.database_path = database_path
+        self.episode_gap = timedelta(seconds=episode_gap_seconds)
+        self.room_id = room_id
+        self.sensor_node = sensor_node
+        self.processing_node = processing_node
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(
+            database_path, timeout=30.0, check_same_thread=False
+        )
+        self._connection.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA foreign_keys=ON")
+        self._create_schema()
+        self.expire_events(utc_now())
+
+    def _create_schema(self) -> None:
+        with self._connection:
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    event_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL CHECK (state IN ('confirmed','active','ended')),
+                    revision INTEGER NOT NULL,
+                    started_at TEXT NOT NULL,
+                    confirmed_at TEXT NOT NULL,
+                    last_confirmation_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    clip_count INTEGER NOT NULL,
+                    maximum_detector_score REAL NOT NULL,
+                    probable_type TEXT,
+                    type_confidence REAL,
+                    type_accepted INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS clips (
+                    clip_id TEXT PRIMARY KEY,
+                    event_id TEXT REFERENCES events(event_id),
+                    received_at TEXT NOT NULL,
+                    sequence INTEGER,
+                    audio_path TEXT,
+                    audio_sha256 TEXT,
+                    duration_s REAL NOT NULL,
+                    esp32_score REAL,
+                    detector_score REAL NOT NULL,
+                    detector_threshold REAL NOT NULL,
+                    cry_detected INTEGER NOT NULL,
+                    type_result_json TEXT,
+                    inference_record_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS event_transitions (
+                    event_id TEXT NOT NULL REFERENCES events(event_id),
+                    revision INTEGER NOT NULL,
+                    previous_state TEXT,
+                    new_state TEXT NOT NULL,
+                    transitioned_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (event_id, revision)
+                );
+
+                CREATE TABLE IF NOT EXISTS mqtt_outbox (
+                    outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic TEXT NOT NULL,
+                    qos INTEGER NOT NULL,
+                    retain INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    event_id TEXT,
+                    revision INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    published_at TEXT,
+                    last_error TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS notification_deliveries (
+                    event_id TEXT PRIMARY KEY REFERENCES events(event_id),
+                    acknowledged_at TEXT NOT NULL,
+                    acknowledgement_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_events_open
+                    ON events(state, last_confirmation_at);
+                CREATE INDEX IF NOT EXISTS idx_outbox_pending
+                    ON mqtt_outbox(published_at, outbox_id);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def _open_event(self) -> sqlite3.Row | None:
+        return self._connection.execute(
+            """
+            SELECT * FROM events
+            WHERE state IN ('confirmed', 'active')
+            ORDER BY last_confirmation_at DESC LIMIT 1
+            """
+        ).fetchone()
+
+    def handle_inference(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        """Persist one inference and return its event transition, if any."""
+        received_at = parse_timestamp(record["received_at_utc"])
+        detector = record["raspberry_detector"]
+        is_cry = bool(detector["cry_detected"])
+        clip_id = f"clip-{uuid.uuid4()}"
+
+        with self._lock, self._connection:
+            self._expire_locked(received_at)
+            event = self._open_event() if is_cry else None
+            event_id: str | None = None
+            transition: dict[str, Any] | None = None
+            transition_state: str | None = None
+            previous_state: str | None = None
+
+            if is_cry and event is None:
+                event_id = self._new_event_id(received_at)
+                now_text = received_at.isoformat()
+                type_fields = self._type_fields(record.get("cry_type_classifier"))
+                self._connection.execute(
+                    """
+                    INSERT INTO events (
+                        event_id, state, revision, started_at, confirmed_at,
+                        last_confirmation_at, clip_count, maximum_detector_score,
+                        probable_type, type_confidence, type_accepted,
+                        created_at, updated_at
+                    ) VALUES (?, 'confirmed', 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        now_text,
+                        now_text,
+                        now_text,
+                        float(detector["score"]),
+                        *type_fields,
+                        now_text,
+                        now_text,
+                    ),
+                )
+                transition_state = "confirmed"
+            elif is_cry and event is not None:
+                event_id = str(event["event_id"])
+                revision = int(event["revision"]) + 1
+                type_fields = self._aggregate_type_fields(
+                    event, record.get("cry_type_classifier")
+                )
+                self._connection.execute(
+                    """
+                    UPDATE events SET state='active', revision=?,
+                        last_confirmation_at=?, clip_count=clip_count+1,
+                        maximum_detector_score=MAX(maximum_detector_score, ?),
+                        probable_type=?, type_confidence=?, type_accepted=?,
+                        updated_at=? WHERE event_id=?
+                    """,
+                    (
+                        revision,
+                        received_at.isoformat(),
+                        float(detector["score"]),
+                        *type_fields,
+                        received_at.isoformat(),
+                        event_id,
+                    ),
+                )
+                previous_state = str(event["state"])
+                transition_state = "active"
+
+            esp32 = record["esp32"]
+            self._connection.execute(
+                """
+                INSERT INTO clips (
+                    clip_id, event_id, received_at, sequence, audio_path,
+                    audio_sha256, duration_s, esp32_score, detector_score,
+                    detector_threshold, cry_detected, type_result_json,
+                    inference_record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clip_id,
+                    event_id,
+                    received_at.isoformat(),
+                    esp32.get("sequence"),
+                    record.get("wav_path"),
+                    file_sha256(record.get("wav_path")),
+                    float(esp32["duration_seconds"]),
+                    esp32.get("esp32_trigger_score"),
+                    float(detector["score"]),
+                    float(detector["threshold"]),
+                    int(is_cry),
+                    json_text(record.get("cry_type_classifier")),
+                    json_text(record),
+                ),
+            )
+            if event_id is not None and transition_state is not None:
+                transition = self._publish_transition_locked(
+                    event_id,
+                    previous_state=previous_state,
+                    state=transition_state,
+                    at=received_at,
+                )
+            return transition
+
+    def expire_events(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        with self._lock, self._connection:
+            return self._expire_locked(now or utc_now())
+
+    def _expire_locked(self, now: datetime) -> list[dict[str, Any]]:
+        transitions: list[dict[str, Any]] = []
+        rows = self._connection.execute(
+            "SELECT * FROM events WHERE state IN ('confirmed','active')"
+        ).fetchall()
+        for event in rows:
+            last = parse_timestamp(str(event["last_confirmation_at"]))
+            if now - last < self.episode_gap:
+                continue
+            revision = int(event["revision"]) + 1
+            ended_at = last + self.episode_gap
+            self._connection.execute(
+                """
+                UPDATE events SET state='ended', revision=?, ended_at=?, updated_at=?
+                WHERE event_id=?
+                """,
+                (revision, ended_at.isoformat(), now.isoformat(), event["event_id"]),
+            )
+            transitions.append(
+                self._publish_transition_locked(
+                    str(event["event_id"]),
+                    previous_state=str(event["state"]),
+                    state="ended",
+                    at=ended_at,
+                )
+            )
+        return transitions
+
+    def _new_event_id(self, received_at: datetime) -> str:
+        return f"cry-{received_at.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+
+    @staticmethod
+    def _type_fields(result: dict[str, Any] | None) -> tuple[Any, Any, Any]:
+        if result is None:
+            return (None, None, None)
+        return (
+            str(result.get("label", "unknown")),
+            float(result.get("confidence", 0.0)),
+            int(bool(result.get("accepted", False))),
+        )
+
+    @classmethod
+    def _aggregate_type_fields(
+        cls, event: sqlite3.Row, result: dict[str, Any] | None
+    ) -> tuple[Any, Any, Any]:
+        new_fields = cls._type_fields(result)
+        old_fields = (
+            event["probable_type"],
+            event["type_confidence"],
+            event["type_accepted"],
+        )
+        if result is None:
+            return old_fields
+        new_confidence = float(new_fields[1] or 0.0)
+        old_confidence = float(old_fields[1] or 0.0)
+        new_accepted = bool(new_fields[2])
+        old_accepted = bool(old_fields[2])
+        if old_accepted and not new_accepted:
+            return old_fields
+        if new_accepted and not old_accepted:
+            return new_fields
+        return new_fields if new_confidence > old_confidence else old_fields
+
+    def _event_payload(self, event_id: str) -> dict[str, Any]:
+        event = self._connection.execute(
+            "SELECT * FROM events WHERE event_id=?", (event_id,)
+        ).fetchone()
+        if event is None:
+            raise RuntimeError(f"Missing event {event_id}")
+        duration_end = (
+            parse_timestamp(str(event["ended_at"]))
+            if event["ended_at"]
+            else parse_timestamp(str(event["last_confirmation_at"]))
+        )
+        duration = duration_end - parse_timestamp(str(event["started_at"]))
+        clip = self._connection.execute(
+            """
+            SELECT detector_score, detector_threshold, type_result_json,
+                   inference_record_json FROM clips WHERE event_id=?
+            ORDER BY received_at DESC LIMIT 1
+            """,
+            (event_id,),
+        ).fetchone()
+        type_result = json.loads(clip["type_result_json"]) if clip else None
+        inference = json.loads(clip["inference_record_json"]) if clip else {}
+        detector = inference.get("raspberry_detector", {})
+        model_path = inference.get("model_path")
+        cry_type: dict[str, Any] = {
+            "label": event["probable_type"] or "unknown",
+            "candidate_label": (
+                type_result.get("candidate_label") if type_result else None
+            ),
+            "confidence": event["type_confidence"],
+            "accepted": bool(event["type_accepted"]),
+            "informational": True,
+            "model_version": "efficientat-mn10-type-v1",
+        }
+        return {
+            "schema_version": 1,
+            "event_id": event_id,
+            "revision": int(event["revision"]),
+            "state": str(event["state"]),
+            "started_at": str(event["started_at"]),
+            "confirmed_at": str(event["confirmed_at"]),
+            "ended_at": event["ended_at"],
+            "duration_s": max(0.0, duration.total_seconds()),
+            "clip_count": int(event["clip_count"]),
+            "room_id": self.room_id,
+            "sensor_node": self.sensor_node,
+            "processing_node": self.processing_node,
+            "detector": {
+                "score": float(detector.get("score", event["maximum_detector_score"])),
+                "maximum_score": float(event["maximum_detector_score"]),
+                "threshold": detector.get("threshold"),
+                "model_version": Path(model_path).stem if model_path else None,
+            },
+            "cry_type": cry_type,
+            "audio_available": bool(inference.get("wav_path")),
+        }
+
+    def _publish_transition_locked(
+        self,
+        event_id: str,
+        *,
+        previous_state: str | None,
+        state: str,
+        at: datetime,
+    ) -> dict[str, Any]:
+        payload = self._event_payload(event_id)
+        payload_text = json_text(payload)
+        self._connection.execute(
+            """
+            INSERT INTO event_transitions (
+                event_id, revision, previous_state, new_state,
+                transitioned_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                payload["revision"],
+                previous_state,
+                state,
+                at.isoformat(),
+                payload_text,
+            ),
+        )
+        self._queue_locked(
+            EVENT_TOPIC,
+            payload,
+            qos=1,
+            retain=False,
+            event_id=event_id,
+            revision=int(payload["revision"]),
+        )
+        if state == "confirmed" and int(payload["revision"]) == 1:
+            self._queue_locked(
+                f"{NOTIFICATION_PENDING_PREFIX}/{event_id}",
+                payload,
+                qos=1,
+                retain=True,
+                event_id=event_id,
+                revision=1,
+            )
+        state_payload = {
+            "schema_version": 1,
+            "state": "idle" if state == "ended" else "crying",
+            "event_id": None if state == "ended" else event_id,
+            "updated_at": at.isoformat(),
+        }
+        self._queue_locked(
+            STATE_TOPIC,
+            state_payload,
+            qos=1,
+            retain=True,
+            event_id=event_id,
+            revision=int(payload["revision"]),
+        )
+        return payload
+
+    def _queue_locked(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        qos: int,
+        retain: bool,
+        event_id: str | None,
+        revision: int | None,
+    ) -> None:
+        self._queue_raw_locked(
+            topic,
+            json_text(payload),
+            qos=qos,
+            retain=retain,
+            event_id=event_id,
+            revision=revision,
+        )
+
+    def _queue_raw_locked(
+        self,
+        topic: str,
+        payload: str,
+        *,
+        qos: int,
+        retain: bool,
+        event_id: str | None,
+        revision: int | None,
+    ) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO mqtt_outbox (
+                topic, qos, retain, payload_json, event_id, revision, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                topic,
+                qos,
+                int(retain),
+                payload,
+                event_id,
+                revision,
+                utc_now().isoformat(),
+            ),
+        )
+
+    def acknowledge_notification(
+        self, event_id: str, acknowledgement: dict[str, Any]
+    ) -> bool:
+        """Persist a Home Assistant delivery acknowledgment and clear its queue."""
+        with self._lock, self._connection:
+            event = self._connection.execute(
+                "SELECT 1 FROM events WHERE event_id=?", (event_id,)
+            ).fetchone()
+            if event is None:
+                LOGGER.warning("Ignoring notification acknowledgment for %s", event_id)
+                return False
+            existing = self._connection.execute(
+                "SELECT 1 FROM notification_deliveries WHERE event_id=?", (event_id,)
+            ).fetchone()
+            if existing is not None:
+                return False
+            self._connection.execute(
+                """
+                INSERT INTO notification_deliveries (
+                    event_id, acknowledged_at, acknowledgement_json
+                ) VALUES (?, ?, ?)
+                """,
+                (event_id, utc_now().isoformat(), json_text(acknowledgement)),
+            )
+            self._queue_raw_locked(
+                f"{NOTIFICATION_PENDING_PREFIX}/{event_id}",
+                "",
+                qos=1,
+                retain=True,
+                event_id=event_id,
+                revision=None,
+            )
+            self._queue_raw_locked(
+                f"{NOTIFICATION_ACK_PREFIX}/{event_id}",
+                "",
+                qos=1,
+                retain=True,
+                event_id=event_id,
+                revision=None,
+            )
+            return True
+
+    def pending_messages(self, limit: int = 20) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._connection.execute(
+                """
+                SELECT * FROM mqtt_outbox WHERE published_at IS NULL
+                ORDER BY outbox_id LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    def mark_published(self, outbox_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE mqtt_outbox SET published_at=?, attempts=attempts+1,
+                    last_error=NULL WHERE outbox_id=?
+                """,
+                (utc_now().isoformat(), outbox_id),
+            )
+
+    def mark_failed(self, outbox_id: int, error: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE mqtt_outbox SET attempts=attempts+1, last_error=?
+                WHERE outbox_id=?
+                """,
+                (error[:500], outbox_id),
+            )
+
+
+class MqttOutboxWorker:
+    """Publish persisted outbox records through an authenticated MQTT client."""
+
+    def __init__(
+        self,
+        store: EventStore,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        processing_node: str = "raspberry-pi-01",
+    ) -> None:
+        try:
+            import paho.mqtt.client as mqtt
+        except ImportError as exc:
+            raise RuntimeError(
+                "paho-mqtt is required when the event service is enabled"
+            ) from exc
+        self.store = store
+        self.host = host
+        self.port = port
+        self._mqtt = mqtt
+        self._connected = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"cry-event-{processing_node}",
+            protocol=mqtt.MQTTv311,
+        )
+        self.client.username_pw_set(username, password)
+        self.client.will_set(
+            AVAILABILITY_TOPIC,
+            payload=json_text({"state": "offline", "node_id": processing_node}),
+            qos=1,
+            retain=True,
+        )
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self.processing_node = processing_node
+
+    def _on_connect(
+        self,
+        client: Any,
+        userdata: Any,
+        flags: Any,
+        reason: Any,
+        properties: Any,
+    ) -> None:
+        if reason == 0:
+            self._connected.set()
+            client.subscribe(f"{NOTIFICATION_ACK_PREFIX}/+", qos=1)
+            client.publish(
+                AVAILABILITY_TOPIC,
+                json_text({"state": "online", "node_id": self.processing_node}),
+                qos=1,
+                retain=True,
+            )
+            LOGGER.info("Connected to MQTT broker %s:%d", self.host, self.port)
+        else:
+            LOGGER.error("MQTT connection rejected: %s", reason)
+
+    def _on_disconnect(
+        self,
+        client: Any,
+        userdata: Any,
+        flags: Any,
+        reason: Any,
+        properties: Any,
+    ) -> None:
+        self._connected.clear()
+        if not self._stop.is_set():
+            LOGGER.warning("MQTT disconnected: %s", reason)
+
+    def _on_message(self, client: Any, userdata: Any, message: Any) -> None:
+        prefix = f"{NOTIFICATION_ACK_PREFIX}/"
+        if not message.topic.startswith(prefix) or not message.payload:
+            return
+        event_id = message.topic[len(prefix) :]
+        try:
+            acknowledgement = json.loads(message.payload.decode("utf-8"))
+            if not isinstance(acknowledgement, dict):
+                raise ValueError("acknowledgment payload must be an object")
+            if acknowledgement.get("event_id") != event_id:
+                raise ValueError("acknowledgment event ID does not match its topic")
+            if self.store.acknowledge_notification(event_id, acknowledgement):
+                LOGGER.info("Notification acknowledged event_id=%s", event_id)
+        except Exception as exc:
+            LOGGER.warning("Invalid notification acknowledgment: %s", exc)
+
+    def start(self) -> None:
+        self.client.connect_async(self.host, self.port, keepalive=30)
+        self.client.loop_start()
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+        if self._connected.is_set():
+            self.client.publish(
+                AVAILABILITY_TOPIC,
+                json_text({"state": "offline", "node_id": self.processing_node}),
+                qos=1,
+                retain=True,
+            ).wait_for_publish(timeout=2.0)
+        self.client.disconnect()
+        self.client.loop_stop()
+
+    def _run(self) -> None:
+        while not self._stop.wait(1.0):
+            for transition in self.store.expire_events():
+                LOGGER.info(
+                    "Ended cry episode event_id=%s revision=%s",
+                    transition["event_id"],
+                    transition["revision"],
+                )
+            if not self._connected.is_set():
+                continue
+            for message in self.store.pending_messages():
+                try:
+                    info = self.client.publish(
+                        str(message["topic"]),
+                        str(message["payload_json"]),
+                        qos=int(message["qos"]),
+                        retain=bool(message["retain"]),
+                    )
+                    info.wait_for_publish(timeout=5.0)
+                    if not info.is_published():
+                        raise RuntimeError("MQTT publish was not acknowledged")
+                    self.store.mark_published(int(message["outbox_id"]))
+                except Exception as exc:
+                    self.store.mark_failed(int(message["outbox_id"]), str(exc))
+                    LOGGER.warning("MQTT outbox publish failed: %s", exc)
+                    break
+
+
+def mqtt_credentials_from_environment() -> tuple[str, str]:
+    username = os.environ.get("CRY_MQTT_USERNAME", "")
+    password = os.environ.get("CRY_MQTT_PASSWORD", "")
+    if not username or not password:
+        raise RuntimeError(
+            "CRY_MQTT_USERNAME and CRY_MQTT_PASSWORD must be configured"
+        )
+    return username, password
