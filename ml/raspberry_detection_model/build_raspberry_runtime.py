@@ -53,7 +53,7 @@ def main() -> None:
     parser.add_argument("--artifact-root", type=Path, default=MODEL_ROOT / "artifacts" / "efficientat_mn10_binary_v2")
     parser.add_argument("--output-root", type=Path, default=MODEL_ROOT / "uploads")
     parser.add_argument("--package-name", help="Name of the ZIP archive and its top-level directory.")
-    parser.add_argument("--type-artifact-root", type=Path, default=CLASSIFICATION_ROOT / "artifacts" / "efficientat_mn10_type_v1")
+    parser.add_argument("--type-artifact-root", type=Path, default=CLASSIFICATION_ROOT / "artifacts" / "efficientat_mn10_type_dbl_tier12_v3")
     parser.add_argument("--type-abstention-threshold", type=float, default=None)
     args = parser.parse_args()
     version = args.artifact_root.name.rsplit("_", maxsplit=1)[-1]

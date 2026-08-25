@@ -81,14 +81,15 @@ def inspect_source_wav(path: Path) -> dict[str, Any]:
         frame_count = wav_file.getnframes()
         compression = wav_file.getcomptype()
 
-    if channels != EXPECTED_CHANNELS:
-        raise ValueError(f"{path} must be mono PCM16 WAV, got channels={channels}")
+    if channels < 1:
+        raise ValueError(f"{path} must contain at least one PCM16 channel, got channels={channels}")
     if sample_width != EXPECTED_BITS_PER_SAMPLE // 8:
         raise ValueError(f"{path} must be 16-bit PCM, got sample_width={sample_width}")
     if compression != "NONE":
         raise ValueError(f"{path} must be uncompressed PCM WAV, got compression={compression}")
 
     return {
+        "source_channels": channels,
         "source_sample_rate": sample_rate,
         "sample_count": frame_count,
         "duration_seconds": frame_count / float(sample_rate),
@@ -609,6 +610,7 @@ def main() -> int:
                 client.start(sample_id, args.start_delay_ms)
                 print(
                     f"[play] {label} {source_path.name} duration={validation['duration_seconds']:.3f}s "
+                    f"source_channels={validation['source_channels']} "
                     f"source_rate={validation['source_sample_rate']} playback_rate={EXPECTED_SAMPLE_RATE} "
                     f"samples={source_sample_count} start_delay_ms={args.start_delay_ms}"
                 )

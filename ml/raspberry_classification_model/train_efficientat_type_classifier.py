@@ -141,6 +141,34 @@ class TypeBagDataset(Dataset[dict[str, Any]]):
         self.hop_samples = round(float(config["instances"]["hop_s"]) * self.rate)
         self.max_instances = int(config["instances"]["max_instances_per_bag"])
         self.augmentation = config["augmentation"]
+        self.background_paths: list[Path] = []
+        background_probability = float(
+            self.augmentation.get("background_mix_probability", 0.0)
+        )
+        if self.training and background_probability > 0.0:
+            relative_manifest = self.augmentation.get("background_manifest")
+            if not relative_manifest:
+                raise ValueError(
+                    "background_manifest is required when background mixing is enabled"
+                )
+            manifest_path = self.root / str(relative_manifest)
+            with manifest_path.open(newline="", encoding="utf-8") as handle:
+                background_rows = list(csv.DictReader(handle))
+            self.background_paths = [
+                self.root / row["audio_path"] for row in background_rows
+            ]
+            missing = [path for path in self.background_paths if not path.is_file()]
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing {len(missing)} background files; first={missing[0]}"
+                )
+            if not self.background_paths:
+                raise ValueError(f"Background manifest is empty: {manifest_path}")
+            print(
+                f"Loaded {len(self.background_paths)} train-only background files "
+                f"from {manifest_path}",
+                flush=True,
+            )
 
     def __len__(self) -> int:
         return len(self.bags)
@@ -186,6 +214,40 @@ class TypeBagDataset(Dataset[dict[str, Any]]):
             output[:] = waveform
         return output
 
+    def _background_segment(self) -> np.ndarray:
+        path = self.background_paths[np.random.randint(0, len(self.background_paths))]
+        audio, rate = sf.read(path, dtype="float32", always_2d=False)
+        if rate != self.rate or audio.ndim != 1 or audio.size == 0:
+            raise ValueError(
+                f"Invalid prepared background {path}: shape={audio.shape}, rate={rate}"
+            )
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+        audio = audio - float(np.mean(audio))
+        if len(audio) >= self.instance_samples:
+            start = np.random.randint(0, len(audio) - self.instance_samples + 1)
+            return audio[start : start + self.instance_samples].copy()
+        repetitions = math.ceil(self.instance_samples / len(audio))
+        return np.tile(audio, repetitions)[: self.instance_samples].copy()
+
+    def _mix_background(self, waveform: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
+        if not self.background_paths:
+            return waveform
+        if np.random.random() >= float(cfg.get("background_mix_probability", 0.0)):
+            return waveform
+        background = self._background_segment()
+        signal_rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
+        background_rms = float(
+            np.sqrt(np.mean(np.square(background, dtype=np.float64)))
+        )
+        if signal_rms <= 1e-7 or background_rms <= 1e-7:
+            return waveform
+        snr_db = np.random.uniform(
+            float(cfg["background_snr_db_min"]),
+            float(cfg["background_snr_db_max"]),
+        )
+        target_background_rms = signal_rms / (10.0 ** (snr_db / 20.0))
+        return waveform + background * (target_background_rms / background_rms)
+
     def _augment(self, waveform: np.ndarray) -> np.ndarray:
         if not self.training or not self.augmentation["enabled"]:
             return waveform
@@ -205,6 +267,7 @@ class TypeBagDataset(Dataset[dict[str, Any]]):
             waveform = self._shift(waveform, np.random.randint(-maximum_shift, maximum_shift + 1))
         gain_db = np.random.uniform(-float(cfg["gain_db"]), float(cfg["gain_db"]))
         waveform = waveform * (10.0 ** (gain_db / 20.0))
+        waveform = self._mix_background(waveform, cfg)
         if np.random.random() < float(cfg["noise_probability"]):
             rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
             if rms > 1e-7:
@@ -456,6 +519,25 @@ def metrics(labels: np.ndarray, probabilities: np.ndarray) -> dict[str, Any]:
     }
 
 
+def evaluation_variant_subset(
+    frame: pd.DataFrame,
+    config: dict[str, Any],
+    key: str,
+) -> pd.DataFrame:
+    variant = str(config.get("evaluation", {}).get(key, "")).strip()
+    if not variant:
+        return frame
+    subset = frame[frame["variant_id"] == variant].reset_index(drop=True)
+    if subset.empty:
+        raise ValueError(f"No rows match evaluation {key}={variant!r}")
+    missing = set(LABELS) - set(subset["label_name"])
+    if missing:
+        raise ValueError(
+            f"Evaluation {key}={variant!r} is missing classes: {sorted(missing)}"
+        )
+    return subset
+
+
 @torch.no_grad()
 def predict(model: TypeClassifier, loader: DataLoader, device: torch.device, label: str) -> pd.DataFrame:
     model.eval()
@@ -565,13 +647,14 @@ def training_epoch(model: TypeClassifier, loader: DataLoader, optimizer: torch.o
             float(config["training"]["gradient_clip_norm"]),
         )
         optimizer.step()
-        losses += float(loss) * len(raw["bags"])
+        loss_value = float(loss.detach())
+        losses += loss_value * len(raw["bags"])
         labels.append(raw["labels"].numpy())
         probabilities.append(torch.softmax(logits.detach(), dim=1).cpu().numpy())
         if batch_index % int(config["training"]["log_every_batches"]) == 0 or batch_index == len(loader):
             print(
                 f"epoch {epoch:02d} batch {batch_index:04d}/{len(loader):04d} "
-                f"loss={float(loss):.4f} elapsed={time.time()-started:.1f}s",
+                f"loss={loss_value:.4f} elapsed={time.time()-started:.1f}s",
                 flush=True,
             )
     result = metrics(np.concatenate(labels), np.concatenate(probabilities))
@@ -598,13 +681,11 @@ def export_onnx(model: TypeClassifier, output: Path, config: dict[str, Any], dev
             self.backbone = classifier.backbone
         def forward(self, spectrogram: torch.Tensor) -> torch.Tensor:
             logits, _ = self.backbone(spectrogram)
-            # EfficientAT retains a leading singleton ensemble axis. Remove it
-            # explicitly so ONNX dynamic batching is [instances, classes], not
-            # the misleading [1, instances, classes] shape that a one-item
-            # parity check cannot reveal.
-            if logits.ndim == 3 and logits.shape[0] == 1:
-                logits = logits.squeeze(0)
-            return logits
+            # EfficientAT may retain a leading singleton ensemble axis. A
+            # Python rank/shape branch is folded away by the legacy exporter
+            # when traced with a one-item dummy and then fails for dynamic
+            # batches. Reshape from the dynamic input batch dimension instead.
+            return logits.reshape(spectrogram.shape[0], len(LABELS))
     wrapper = InstanceModel(model).eval().to(device)
     samples = round(float(config["instances"]["duration_s"]) * int(config["instances"]["source_sample_rate_hz"]))
     dummy = model.frontend(torch.zeros(1, samples, device=device)).unsqueeze(1)
@@ -691,6 +772,14 @@ def main() -> None:
         print(f"Resuming after epoch {resume['epoch']}", flush=True)
 
     fine_tuning = start_epoch > warmup
+    patience = int(config["training"]["early_stopping_patience"])
+    if resume and fine_tuning and stale >= patience:
+        print(
+            "The saved checkpoint already satisfied early stopping; skipping "
+            "additional training and rebuilding final evaluation/export artifacts.",
+            flush=True,
+        )
+        start_epoch = total_epochs + 1
     configure_trainable(model, fine_tuning, int(config["training"]["unfreeze_last_feature_blocks"]))
     optimizer = optimizer_for(model, config, fine_tuning)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -714,7 +803,10 @@ def main() -> None:
             print("Unfroze the final EfficientAT feature blocks.", flush=True)
         train_result = training_epoch(model, loaders["train"], optimizer, device, config, epoch)
         validation = predict(model, loaders["val"], device, f"validation epoch {epoch}")
-        val_labels, val_logits = frame_arrays(validation)
+        selection_validation = evaluation_variant_subset(
+            validation, config, "selection_variant"
+        )
+        val_labels, val_logits = frame_arrays(selection_validation)
         val_result = metrics(val_labels, softmax(val_logits))
         scheduler.step(val_result["macro_f1"])
         row = {
@@ -737,7 +829,7 @@ def main() -> None:
             "finetune" if fine_tuning else "head", history, manifest_hash, config_hash,
         )
         pd.DataFrame(history).to_csv(args.output_root / "training_log.csv", index=False)
-        if fine_tuning and stale >= int(config["training"]["early_stopping_patience"]):
+        if fine_tuning and stale >= patience:
             print(f"Early stopping after {stale} epochs without improvement", flush=True)
             break
 
@@ -747,15 +839,27 @@ def main() -> None:
     test = predict(model, loaders["test"], device, "sealed test")
     validation.to_csv(args.output_root / "validation_predictions.csv", index=False)
     test.to_csv(args.output_root / "test_predictions.csv", index=False)
-    temperature = fit_temperature(validation)
+    calibration_validation = evaluation_variant_subset(
+        validation, config, "calibration_variant"
+    )
+    temperature = fit_temperature(calibration_validation)
     abstention = select_abstention(
-        validation, temperature, float(config["evaluation"]["target_selective_accuracy"])
+        calibration_validation,
+        temperature,
+        float(config["evaluation"]["target_selective_accuracy"]),
     )
     val_labels, _ = frame_arrays(validation)
     test_labels, _ = frame_arrays(test)
     evaluation = {
         "best_epoch": int(best_payload["epoch"]),
         "best_validation_macro_f1": float(best_payload["val_macro_f1"]),
+        "selection_variant": str(
+            config.get("evaluation", {}).get("selection_variant", "")
+        ) or None,
+        "calibration_variant": str(
+            config.get("evaluation", {}).get("calibration_variant", "")
+        ) or None,
+        "calibration_rows": len(calibration_validation),
         "temperature": temperature,
         "abstention_threshold": abstention,
         "validation": metrics(val_labels, calibrated_probabilities(validation, temperature)),
@@ -768,6 +872,16 @@ def main() -> None:
         evaluation.setdefault("test_by_source", {})[source] = metrics(
             subset_labels, calibrated_probabilities(subset, temperature)
         )
+    for split_name, frame in (("validation", validation), ("test", test)):
+        for variant, subset in frame.groupby("variant_id"):
+            subset_labels, _ = frame_arrays(subset)
+            result = metrics(
+                subset_labels, calibrated_probabilities(subset, temperature)
+            )
+            result["selective"] = selective_metrics(
+                subset, temperature, abstention
+            )
+            evaluation.setdefault(f"{split_name}_by_variant", {})[variant] = result
     onnx_path = args.output_root / config["export"]["instance_onnx_name"]
     evaluation["onnx"] = export_onnx(model, onnx_path, config, device)
     (args.output_root / "label_map.json").write_text(

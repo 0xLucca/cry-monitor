@@ -24,6 +24,10 @@ REQUIRED = {
     "is_derivative", "evaluation_eligible", "bag_weight", "license",
     "provenance_status", "source_sha256", "prepared_sha256",
 }
+BACKGROUND_REQUIRED = {
+    "background_id", "audio_path", "source_name", "source_relpath",
+    "duration_s", "license", "source_sha256", "prepared_sha256",
+}
 
 
 def sha256(path: Path) -> str:
@@ -57,6 +61,9 @@ def validate(root: Path) -> dict[str, object]:
     source_hash_splits: defaultdict[str, set[str]] = defaultdict(set)
     bag_counts: Counter[tuple[str, str, str]] = Counter()
     bag_ids_seen: set[str] = set()
+    parent_variants: defaultdict[str, set[str]] = defaultdict(set)
+    parent_manifest_values: defaultdict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    tier1_parents: set[str] = set()
 
     for index, row in enumerate(rows, start=2):
         prefix = f"manifest row {index}"
@@ -80,6 +87,12 @@ def validate(root: Path) -> dict[str, object]:
 
         group_splits[row["group_id"]].add(row["split"])
         parent_labels[row["parent_id"]].add(row["label"])
+        parent_variants[row["parent_id"]].add(row["variant_id"])
+        parent_manifest_values[row["parent_id"]].add(
+            (row["label"], row["group_id"], row["split"])
+        )
+        if row["source_name"] == "infantcry_dbl_tier1":
+            tier1_parents.add(row["parent_id"])
         source_hash_labels[row["source_sha256"]].add(row["label"])
         source_hash_splits[row["source_sha256"]].add(row["split"])
         bag_metadata[row["bag_id"]].add(
@@ -130,6 +143,45 @@ def validate(root: Path) -> dict[str, object]:
     inconsistent_bags = {bag: values for bag, values in bag_metadata.items() if len(values) > 1}
     if inconsistent_bags:
         errors.append(f"{len(inconsistent_bags)} bags contain inconsistent metadata")
+    expected_tier1_variant_sets = {
+        frozenset({"original", "target_mic_rerecorded"}),
+        frozenset({"tier1_original", "target_mic_rerecorded"}),
+    }
+    incomplete_tier1_pairs = {
+        parent: parent_variants[parent]
+        for parent in tier1_parents
+        if frozenset(parent_variants[parent]) not in expected_tier1_variant_sets
+    }
+    if incomplete_tier1_pairs:
+        errors.append(
+            f"{len(incomplete_tier1_pairs)} Tier-1 parents do not contain both "
+            f"domain variants; first={next(iter(incomplete_tier1_pairs.items()))}"
+        )
+
+    split_assignments = root / "split_assignments.csv"
+    assignment_rows: list[dict[str, str]] = []
+    if split_assignments.is_file():
+        with split_assignments.open(newline="", encoding="utf-8") as handle:
+            assignment_rows = list(csv.DictReader(handle))
+        assignment_parents = {row["parent_id"] for row in assignment_rows}
+        if len(assignment_parents) != len(assignment_rows):
+            errors.append("split_assignments.csv contains duplicate parent IDs")
+        manifest_parents = set(parent_manifest_values)
+        if frozenset(assignment_parents) not in {
+            frozenset(tier1_parents),
+            frozenset(manifest_parents),
+        }:
+            errors.append(
+                "split_assignments.csv parents differ from both the Tier-1 and full "
+                "manifest parent sets"
+            )
+        for row in assignment_rows:
+            expected = {(row["label"], row["group_id"], row["split"])}
+            if parent_manifest_values[row["parent_id"]] != expected:
+                errors.append(
+                    f"Split assignment differs from manifest for {row['parent_id']}"
+                )
+                break
 
     for split in ("train", "val", "test"):
         present = {label for (row_split, _, label), count in bag_counts.items() if row_split == split and count}
@@ -142,6 +194,47 @@ def validate(root: Path) -> dict[str, object]:
     ]
     if nontrain_small:
         errors.append("The small Mendeley corpus must remain training-only")
+
+    background_rows: list[dict[str, str]] = []
+    background_manifest = root / "background_manifest.csv"
+    if background_manifest.is_file():
+        with background_manifest.open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            if set(reader.fieldnames or ()) != BACKGROUND_REQUIRED:
+                errors.append(
+                    "Background manifest fields differ: "
+                    f"missing={sorted(BACKGROUND_REQUIRED - set(reader.fieldnames or []))}, "
+                    f"extra={sorted(set(reader.fieldnames or []) - BACKGROUND_REQUIRED)}"
+                )
+            background_rows = list(reader)
+        background_ids: set[str] = set()
+        for index, row in enumerate(background_rows, start=2):
+            prefix = f"background row {index}"
+            if row["background_id"] in background_ids:
+                errors.append(f"{prefix}: duplicate background_id")
+            background_ids.add(row["background_id"])
+            path = root / row["audio_path"]
+            if not path.is_file():
+                errors.append(f"{prefix}: missing audio {row['audio_path']}")
+                continue
+            info = sf.info(path)
+            if (
+                info.samplerate != EXPECTED_RATE
+                or info.channels != 1
+                or info.frames <= 0
+                or info.subtype != "PCM_16"
+            ):
+                errors.append(f"{prefix}: invalid prepared background {info}")
+            expected_duration = float(row["duration_s"])
+            if abs(expected_duration - info.duration) > 1.0 / EXPECTED_RATE:
+                errors.append(f"{prefix}: duration mismatch")
+            if sha256(path) != row["prepared_sha256"]:
+                errors.append(f"{prefix}: prepared hash mismatch")
+            if index % 500 == 0:
+                print(
+                    f"Validated {index - 1}/{len(background_rows)} background rows",
+                    flush=True,
+                )
 
     checksum_path = root / "checksums.sha256"
     checksum_entries = 0
@@ -166,6 +259,12 @@ def validate(root: Path) -> dict[str, object]:
         "manifest_rows": len(rows),
         "bags": len(bag_ids_seen),
         "groups": len(group_splits),
+        "tier1_paired_parents": len(tier1_parents),
+        "split_assignment_rows": len(assignment_rows),
+        "background_files": len(background_rows),
+        "background_counts": dict(
+            sorted(Counter(row["source_name"] for row in background_rows).items())
+        ),
         "checksum_entries": checksum_entries,
         "bag_counts": {
             f"{split}:{source}:{label}": count

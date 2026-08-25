@@ -32,8 +32,18 @@ from run_cry_detector import (
 LABELS = ["belly_pain", "burping", "discomfort", "hungry", "tired"]
 POOLING_TEMPERATURE = 0.7
 MAX_INSTANCES = 10
-EXPECTED_MODEL_SHA256 = (
+FALLBACK_MODEL_SHA256 = (
     "079a85992256057ad714e75bee9ebae88483ae2787c20e5e94698a1ba64d53b6"
+)
+RUNTIME_CONFIG_PATH = Path(__file__).resolve().with_name("runtime_config.json")
+RUNTIME_CONFIG = (
+    json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+    if RUNTIME_CONFIG_PATH.is_file()
+    else {}
+)
+EXPECTED_MODEL_SHA256 = RUNTIME_CONFIG.get(
+    "type_model_sha256",
+    FALLBACK_MODEL_SHA256,
 )
 PACKAGED_MODEL = Path(__file__).resolve().with_name(
     "efficientat_mn10_cry_type_instance.onnx"
@@ -42,9 +52,12 @@ PACKAGED_LABEL_MAP = Path(__file__).resolve().with_name("cry_type_label_map.json
 REPOSITORY_ARTIFACT_ROOT = (
     Path(__file__).resolve().parents[1]
     / "artifacts"
-    / "efficientat_mn10_type_v1"
+    / "efficientat_mn10_type_dbl_tier12_v3"
 )
-REPOSITORY_MODEL = REPOSITORY_ARTIFACT_ROOT / PACKAGED_MODEL.name
+REPOSITORY_MODEL = (
+    REPOSITORY_ARTIFACT_ROOT
+    / "efficientat_mn10_cry_type_dbl_tier12_v3_instance.onnx"
+)
 REPOSITORY_LABEL_MAP = REPOSITORY_ARTIFACT_ROOT / "label_map.json"
 DEFAULT_MODEL = PACKAGED_MODEL if PACKAGED_MODEL.is_file() else REPOSITORY_MODEL
 DEFAULT_LABEL_MAP = (
