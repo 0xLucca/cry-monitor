@@ -58,6 +58,15 @@ else()
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
         elseif(SENSOR_NODE_APP STREQUAL "audio-ml-v3-live-trigger-wifi")
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
+        elseif(SENSOR_NODE_APP STREQUAL "audio-ml-v3-low-power-trigger-wifi")
+            # Reuse the validated v3 frontend, model runner, and I2S capture
+            # implementation while providing a separate low-power entrypoint.
+            list(APPEND app_sources
+                ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/audio_capture.cpp
+                ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/feature_quantizer.cpp
+                ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/model_runner.cpp
+                ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/reference_depthwise_conv.cpp
+            )
         elseif(SENSOR_NODE_APP STREQUAL "audio-dsp-cascade-trigger-wifi")
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
         else()
