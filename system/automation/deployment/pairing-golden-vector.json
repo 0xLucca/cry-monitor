@@ -1,0 +1,9 @@
+{
+  "raw_hex": "000102030405060708090a0b0c0d0e0f",
+  "formatted_code": "0004-1061-050R-3GG2-8A1C-60T3-GF",
+  "normalized_code": "00041061050R3GG28A1C60T3GF",
+  "hkdf_salt_utf8": "cry-monitor-v1",
+  "hkdf_info_utf8": "tls-psk",
+  "psk_hex": "358d1c5a63ca3556051617bc0deee81be9dbedc78c2c2cfd955e396cfe8e4e99",
+  "identity": "esp32-ae8189ee543dc5ae"
+}

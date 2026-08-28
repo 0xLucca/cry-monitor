@@ -16,7 +16,7 @@ dependencies:
       require: private
       version: '>=4.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.2.3
   espressif/esp-tflite-micro:
@@ -43,14 +43,26 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 3.0.3
+  espressif/mdns:
+    component_hash: e81ca7a7f53ea34e78274df054da692c272e1315572876b237b1748e267c013b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.11.3
   idf:
     source:
       type: idf
     version: 6.0.1
 direct_dependencies:
 - espressif/esp-dsp
+- espressif/esp-nn
 - espressif/esp-tflite-micro
 - espressif/led_strip
-manifest_hash: 333fb5173633166f6223df600e027a8a7bf5eab2ded80e4031db618b9cc3c07c
+- espressif/mdns
+manifest_hash: 237664d49a02e799a8f92f2ef0cffaf90728cd1b4540d94352cacbb672fb640d
 target: esp32s3
 version: 2.0.0

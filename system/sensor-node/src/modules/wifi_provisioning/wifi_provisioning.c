@@ -7,6 +7,8 @@
 #include "esp_log.h"
 #include "esp_system.h"
 
+#include "modules/receiver_connection/receiver_connection.h"
+
 static const char *TAG = "wifi_provisioning";
 
 #define WIFI_PROVISIONING_AP_PASSWORD "sensornode-setup"
@@ -18,6 +20,7 @@ static const char *TAG = "wifi_provisioning";
 typedef struct {
     wifi_provisioning_t *provisioning;
     wifi_credentials_t credentials;
+    receiver_credentials_t receiver_credentials;
 } wifi_provisioning_attempt_t;
 
 static void wifi_provisioning_lock(wifi_provisioning_t *provisioning)
@@ -129,13 +132,17 @@ static void wifi_provisioning_handle_serial_command(void *context, const char *l
 {
     wifi_provisioning_t *provisioning = (wifi_provisioning_t *) context;
 
-    if (strcmp(line, "wifi-reset") != 0) {
-        ESP_LOGW(TAG, "Ignoring unknown serial command: %s", line);
+    if (strcmp(line, "wifi-reset") == 0) {
+        ESP_LOGW(TAG, "Received serial wifi-reset command");
+        wifi_provisioning_request_wifi_reset(provisioning);
         return;
     }
-
-    ESP_LOGW(TAG, "Received serial wifi-reset command");
-    wifi_provisioning_request_factory_reset(provisioning);
+    if (strcmp(line, "factory-reset") == 0) {
+        ESP_LOGW(TAG, "Received serial factory-reset command");
+        wifi_provisioning_request_factory_reset(provisioning);
+        return;
+    }
+    ESP_LOGW(TAG, "Ignoring unknown serial command: %s", line);
 }
 
 static void wifi_provisioning_set_station_ap_active(wifi_provisioning_t *provisioning, bool active)
@@ -182,7 +189,31 @@ static void wifi_provisioning_connect_task(void *arg)
     result = wifi_station_connect(&provisioning->station, &attempt->credentials);
     if (result == ESP_OK &&
         wifi_station_wait_until_connected(&provisioning->station, pdMS_TO_TICKS(WIFI_PROVISIONING_CONFIGURE_TIMEOUT_MS))) {
-        result = wifi_credentials_save(&attempt->credentials);
+        char validation_error[96] = {0};
+
+        wifi_provisioning_lock(provisioning);
+        provisioning->receiver_validation_active = true;
+        wifi_provisioning_unlock(provisioning);
+        wifi_provisioning_set_last_error(provisioning, "Discovering and securely validating the receiver...");
+        result = receiver_connection_validate(
+            &attempt->receiver_credentials,
+            validation_error,
+            sizeof(validation_error));
+        wifi_provisioning_lock(provisioning);
+        provisioning->receiver_validation_active = false;
+        wifi_provisioning_unlock(provisioning);
+        if (result == ESP_OK) {
+            result = receiver_credentials_save(&attempt->receiver_credentials);
+        }
+        if (result == ESP_OK) {
+            wifi_provisioning_lock(provisioning);
+            memcpy(
+                &provisioning->receiver_credentials,
+                &attempt->receiver_credentials,
+                sizeof(provisioning->receiver_credentials));
+            wifi_provisioning_unlock(provisioning);
+            result = wifi_credentials_save(&attempt->credentials);
+        }
         if (result == ESP_OK) {
             wifi_provisioning_set_last_error(provisioning, NULL);
             wifi_provisioning_finish_connection_attempt(provisioning);
@@ -194,7 +225,9 @@ static void wifi_provisioning_connect_task(void *arg)
         }
 
         wifi_station_disconnect(&provisioning->station);
-        wifi_provisioning_set_last_error(provisioning, "Connected, but failed to save Wi-Fi credentials");
+        wifi_provisioning_set_last_error(
+            provisioning,
+            validation_error[0] == '\0' ? "Connected, but failed to save provisioning state" : validation_error);
     } else {
         wifi_station_get_status(&provisioning->station, &station_status);
         wifi_station_disconnect(&provisioning->station);
@@ -221,6 +254,10 @@ esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning)
     }
 
     memset(provisioning, 0, sizeof(*provisioning));
+    ESP_RETURN_ON_ERROR(
+        receiver_credentials_run_golden_self_test(),
+        TAG,
+        "Pairing derivation self-test failed");
     provisioning->mutex = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(provisioning->mutex != NULL, ESP_ERR_NO_MEM, TAG, "Failed to create provisioning mutex");
     ESP_RETURN_ON_ERROR(wifi_station_init(&provisioning->station), TAG, "Failed to initialize Wi-Fi station");
@@ -231,26 +268,70 @@ esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning)
     return ESP_OK;
 }
 
+esp_err_t wifi_provisioning_prepare(
+    wifi_provisioning_t *provisioning,
+    bool *configured)
+{
+    esp_err_t receiver_result = ESP_OK;
+    esp_err_t wifi_result = ESP_OK;
+
+    if (provisioning == NULL || configured == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *configured = false;
+    memset(&provisioning->saved_wifi_credentials, 0, sizeof(provisioning->saved_wifi_credentials));
+    receiver_result = receiver_credentials_load(&provisioning->receiver_credentials);
+    if (receiver_result != ESP_OK) {
+        ESP_LOGW(TAG, "Stored receiver state is invalid: %s", esp_err_to_name(receiver_result));
+        memset(&provisioning->receiver_credentials, 0, sizeof(provisioning->receiver_credentials));
+    }
+
+    wifi_result = wifi_credentials_load(&provisioning->saved_wifi_credentials);
+    if (wifi_result == ESP_OK && provisioning->saved_wifi_credentials.valid &&
+        provisioning->receiver_credentials.valid) {
+        *configured = true;
+        wifi_provisioning_set_last_error(provisioning, NULL);
+        return ESP_OK;
+    }
+
+    if (!provisioning->receiver_credentials.valid) {
+        wifi_provisioning_set_last_error(provisioning, "Receiver pairing is required");
+    } else {
+        wifi_provisioning_set_last_error(provisioning, "No saved Wi-Fi credentials; receiver pairing is preserved");
+    }
+    ESP_RETURN_ON_ERROR(wifi_provisioning_enter_mode(provisioning), TAG, "Failed to enter provisioning mode");
+    return ESP_OK;
+}
+
+esp_err_t wifi_provisioning_connect_saved(wifi_provisioning_t *provisioning)
+{
+    if (provisioning == NULL || !provisioning->saved_wifi_credentials.valid ||
+        !provisioning->receiver_credentials.valid) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return wifi_station_connect(&provisioning->station, &provisioning->saved_wifi_credentials);
+}
+
 esp_err_t wifi_provisioning_bootstrap(
     wifi_provisioning_t *provisioning,
     TickType_t station_timeout_ticks,
     bool *connected)
 {
-    wifi_credentials_t credentials = {0};
     wifi_station_status_t station_status = {0};
-    esp_err_t result = ESP_OK;
+    bool configured = false;
 
     if (provisioning == NULL || connected == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
     *connected = false;
-    result = wifi_credentials_load(&credentials);
-    if (result == ESP_OK && credentials.valid) {
-        ESP_RETURN_ON_ERROR(
-            wifi_station_connect(&provisioning->station, &credentials),
-            TAG,
-            "Failed to start station connection");
+    ESP_RETURN_ON_ERROR(
+        wifi_provisioning_prepare(provisioning, &configured),
+        TAG,
+        "Failed to prepare provisioning state");
+    if (configured) {
+        ESP_RETURN_ON_ERROR(wifi_provisioning_connect_saved(provisioning), TAG, "Failed to start station connection");
         if (wifi_station_wait_until_connected(
                 &provisioning->station,
                 station_timeout_ticks == 0 ? pdMS_TO_TICKS(WIFI_PROVISIONING_BOOT_CONNECT_TIMEOUT_MS) : station_timeout_ticks)) {
@@ -260,17 +341,14 @@ esp_err_t wifi_provisioning_bootstrap(
         }
 
         wifi_station_get_status(&provisioning->station, &station_status);
-        wifi_station_disconnect(&provisioning->station);
         if (station_status.last_error[0] != '\0') {
             wifi_provisioning_set_last_error(provisioning, station_status.last_error);
         } else {
             wifi_provisioning_set_last_error(provisioning, "Saved Wi-Fi credentials could not connect");
         }
-    } else {
-        wifi_provisioning_set_last_error(provisioning, "No saved Wi-Fi credentials");
+        ESP_LOGW(TAG, "Keeping the configured device in station retry mode; physical reset is required to expose the portal");
+        return ESP_OK;
     }
-
-    ESP_RETURN_ON_ERROR(wifi_provisioning_enter_mode(provisioning), TAG, "Failed to enter provisioning mode");
     return ESP_OK;
 }
 
@@ -285,7 +363,10 @@ esp_err_t wifi_provisioning_get_status(wifi_provisioning_t *provisioning, wifi_p
     wifi_provisioning_lock(provisioning);
     status->provisioning_active = provisioning->provisioning_active;
     status->reboot_scheduled = provisioning->reboot_scheduled;
+    status->paired = provisioning->receiver_credentials.valid;
+    status->receiver_validation_active = provisioning->receiver_validation_active;
     snprintf(status->ap_ssid, sizeof(status->ap_ssid), "%s", provisioning->ap_ssid);
+    snprintf(status->receiver_id, sizeof(status->receiver_id), "%s", provisioning->receiver_credentials.receiver_id);
     snprintf(status->last_error, sizeof(status->last_error), "%s", provisioning->last_error);
     wifi_provisioning_unlock(provisioning);
     return ESP_OK;
@@ -335,12 +416,15 @@ esp_err_t wifi_provisioning_get_networks(
 esp_err_t wifi_provisioning_submit_credentials(
     wifi_provisioning_t *provisioning,
     const char *ssid,
-    const char *password)
+    const char *password,
+    const char *pairing_code)
 {
     wifi_credentials_t credentials = {0};
     wifi_provisioning_attempt_t *attempt = NULL;
 
-    if (provisioning == NULL || ssid == NULL || password == NULL) {
+    receiver_credentials_t receiver_credentials = {0};
+
+    if (provisioning == NULL || ssid == NULL || password == NULL || pairing_code == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -354,6 +438,20 @@ esp_err_t wifi_provisioning_submit_credentials(
     snprintf(credentials.ssid, sizeof(credentials.ssid), "%s", ssid);
     snprintf(credentials.password, sizeof(credentials.password), "%s", password);
     credentials.valid = true;
+
+    wifi_provisioning_lock(provisioning);
+    memcpy(&receiver_credentials, &provisioning->receiver_credentials, sizeof(receiver_credentials));
+    wifi_provisioning_unlock(provisioning);
+    if (pairing_code[0] != '\0') {
+        esp_err_t derive_result = receiver_credentials_derive(pairing_code, &receiver_credentials, NULL, 0);
+        if (derive_result != ESP_OK) {
+            wifi_provisioning_set_last_error(provisioning, "Pairing code must contain 26 valid Crockford Base32 characters");
+            return derive_result;
+        }
+    } else if (!receiver_credentials.valid) {
+        wifi_provisioning_set_last_error(provisioning, "Pairing code is required for an unpaired device");
+        return ESP_ERR_INVALID_ARG;
+    }
 
     wifi_provisioning_lock(provisioning);
     if (provisioning->connection_test_active) {
@@ -372,10 +470,11 @@ esp_err_t wifi_provisioning_submit_credentials(
 
     attempt->provisioning = provisioning;
     memcpy(&attempt->credentials, &credentials, sizeof(credentials));
+    memcpy(&attempt->receiver_credentials, &receiver_credentials, sizeof(receiver_credentials));
     wifi_provisioning_set_last_error(
         provisioning,
-        "Testing submitted Wi-Fi credentials. The setup network may disconnect temporarily.");
-    if (xTaskCreate(wifi_provisioning_connect_task, "prov_connect", 6144, attempt, 4, NULL) != pdPASS) {
+        "Testing Wi-Fi and receiver pairing. The setup network may disconnect temporarily.");
+    if (xTaskCreate(wifi_provisioning_connect_task, "prov_connect", 10240, attempt, 4, NULL) != pdPASS) {
         free(attempt);
         wifi_provisioning_finish_connection_attempt(provisioning);
         return ESP_ERR_NO_MEM;
@@ -384,14 +483,39 @@ esp_err_t wifi_provisioning_submit_credentials(
     return ESP_OK;
 }
 
-esp_err_t wifi_provisioning_request_factory_reset(wifi_provisioning_t *provisioning)
+esp_err_t wifi_provisioning_get_receiver_credentials(
+    wifi_provisioning_t *provisioning,
+    receiver_credentials_t *credentials)
+{
+    if (provisioning == NULL || credentials == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    wifi_provisioning_lock(provisioning);
+    memcpy(credentials, &provisioning->receiver_credentials, sizeof(*credentials));
+    wifi_provisioning_unlock(provisioning);
+    return credentials->valid ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t wifi_provisioning_request_wifi_reset(wifi_provisioning_t *provisioning)
 {
     if (provisioning == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
     ESP_RETURN_ON_ERROR(wifi_credentials_clear(), TAG, "Failed to clear Wi-Fi credentials");
-    wifi_provisioning_set_last_error(provisioning, "Wi-Fi credentials cleared. Rebooting into provisioning mode.");
-    ESP_LOGW(TAG, "Saved Wi-Fi credentials cleared; rebooting into provisioning mode");
+    wifi_provisioning_set_last_error(provisioning, "Wi-Fi credentials cleared; receiver pairing was preserved. Rebooting.");
+    ESP_LOGW(TAG, "Saved Wi-Fi credentials cleared; receiver pairing preserved");
+    return wifi_provisioning_schedule_reboot(provisioning, 500);
+}
+
+esp_err_t wifi_provisioning_request_factory_reset(wifi_provisioning_t *provisioning)
+{
+    if (provisioning == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ESP_RETURN_ON_ERROR(wifi_credentials_clear(), TAG, "Failed to clear Wi-Fi credentials");
+    ESP_RETURN_ON_ERROR(receiver_credentials_clear(), TAG, "Failed to clear receiver pairing");
+    wifi_provisioning_set_last_error(provisioning, "Wi-Fi and receiver pairing cleared. Rebooting.");
+    ESP_LOGW(TAG, "Saved Wi-Fi credentials and receiver pairing cleared");
     return wifi_provisioning_schedule_reboot(provisioning, 500);
 }

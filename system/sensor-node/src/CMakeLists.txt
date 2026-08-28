@@ -25,9 +25,17 @@ file(GLOB_RECURSE common_sources
 )
 
 if(SENSOR_NODE_APP STREQUAL "main")
+    set(main_common_sources ${common_sources})
+    list(REMOVE_ITEM main_common_sources
+        ${CMAKE_SOURCE_DIR}/src/modules/audio_capture/audio_capture.c
+    )
     set(app_sources
-        ${CMAKE_SOURCE_DIR}/src/main.c
-        ${common_sources}
+        ${CMAKE_SOURCE_DIR}/src/main.cpp
+        ${main_common_sources}
+        ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/audio_capture.cpp
+        ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/feature_quantizer.cpp
+        ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/model_runner.cpp
+        ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/reference_depthwise_conv.cpp
     )
 else()
     set(prototype_dir
@@ -69,6 +77,20 @@ else()
             )
         elseif(SENSOR_NODE_APP STREQUAL "audio-dsp-cascade-trigger-wifi")
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
+        elseif(SENSOR_NODE_APP STREQUAL "secure-connectivity-test")
+            # Keep the connectivity validation image free of audio and ML code.
+            list(APPEND app_sources
+                ${CMAKE_SOURCE_DIR}/src/modules/provisioning_dns/provisioning_dns.c
+                ${CMAKE_SOURCE_DIR}/src/modules/provisioning_http/provisioning_http.c
+                ${CMAKE_SOURCE_DIR}/src/modules/provisioning_reset_button/provisioning_reset_button.c
+                ${CMAKE_SOURCE_DIR}/src/modules/receiver_connection/receiver_connection.c
+                ${CMAKE_SOURCE_DIR}/src/modules/receiver_credentials/receiver_credentials.c
+                ${CMAKE_SOURCE_DIR}/src/modules/rgb_led/rgb_led.c
+                ${CMAKE_SOURCE_DIR}/src/modules/serial_control/serial_control.c
+                ${CMAKE_SOURCE_DIR}/src/modules/wifi_credentials/wifi_credentials.c
+                ${CMAKE_SOURCE_DIR}/src/modules/wifi_provisioning/wifi_provisioning.c
+                ${CMAKE_SOURCE_DIR}/src/modules/wifi_station/wifi_station.c
+            )
         else()
             list(APPEND app_sources ${common_sources})
         endif()
@@ -79,12 +101,20 @@ endif()
 
 message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 
+set(component_requires
+    driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server mdns esp-tls mbedtls
+)
+if(NOT SENSOR_NODE_APP STREQUAL "secure-connectivity-test")
+    list(APPEND component_requires esp-dsp esp-tflite-micro)
+endif()
+
 idf_component_register(
     SRCS ${app_sources}
-    INCLUDE_DIRS "."
-    REQUIRES driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server esp-dsp esp-tflite-micro
+    INCLUDE_DIRS "." "${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi"
+    REQUIRES ${component_requires}
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-Wno-error>
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-error>
 )

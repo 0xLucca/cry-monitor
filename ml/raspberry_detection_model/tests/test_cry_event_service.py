@@ -138,22 +138,65 @@ class EventStoreTest(unittest.TestCase):
         states = sorted(row["state"] for row in self.rows("events"))
         self.assertEqual(states, ["confirmed", "ended"])
 
-    def test_abstention_does_not_replace_an_accepted_type(self) -> None:
+    def test_follow_up_classification_never_replaces_initial_type(self) -> None:
         self.store.handle_inference(inference(self.start, cry=True))
         follow_up = inference(self.start + timedelta(seconds=5), cry=True)
         follow_up["cry_type_classifier"] = {
-            "label": "unknown",
+            "label": "hungry",
             "candidate_label": "hungry",
             "confidence": 0.95,
-            "accepted": False,
+            "accepted": True,
         }
 
-        self.store.handle_inference(follow_up)
+        transition = self.store.handle_inference(follow_up)
 
         event = self.rows("events")[0]
         self.assertEqual(event["probable_type"], "tired")
         self.assertEqual(event["type_confidence"], 0.81)
         self.assertEqual(event["type_accepted"], 1)
+        self.assertEqual(transition["cry_type"]["label"], "tired")
+        self.assertEqual(transition["cry_type"]["candidate_label"], "tired")
+
+    def test_initial_abstention_is_immutable_for_the_episode(self) -> None:
+        first = inference(self.start, cry=True)
+        first["cry_type_classifier"] = {
+            "label": "unknown",
+            "candidate_label": "tired",
+            "confidence": 0.30,
+            "accepted": False,
+        }
+        self.store.handle_inference(first)
+
+        follow_up = inference(self.start + timedelta(seconds=5), cry=True)
+        follow_up["cry_type_classifier"] = {
+            "label": "hungry",
+            "candidate_label": "hungry",
+            "confidence": 0.99,
+            "accepted": True,
+        }
+        transition = self.store.handle_inference(follow_up)
+
+        event = self.rows("events")[0]
+        self.assertEqual(event["probable_type"], "unknown")
+        self.assertEqual(event["type_confidence"], 0.30)
+        self.assertEqual(event["type_accepted"], 0)
+        self.assertEqual(transition["cry_type"]["label"], "unknown")
+        self.assertEqual(transition["cry_type"]["candidate_label"], "tired")
+
+    def test_type_classification_is_needed_only_for_first_clip(self) -> None:
+        self.assertTrue(self.store.needs_initial_type_classification(self.start))
+        self.store.handle_inference(inference(self.start, cry=True))
+
+        self.assertFalse(
+            self.store.needs_initial_type_classification(
+                self.start + timedelta(seconds=14)
+            )
+        )
+        self.assertTrue(
+            self.store.needs_initial_type_classification(
+                self.start + timedelta(seconds=15)
+            )
+        )
 
 
 if __name__ == "__main__":

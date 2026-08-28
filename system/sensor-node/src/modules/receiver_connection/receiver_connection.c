@@ -1,0 +1,369 @@
+#include "modules/receiver_connection/receiver_connection.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_tls.h"
+#include "lwip/inet.h"
+#include "mbedtls/ssl_ciphersuites.h"
+#include "mdns.h"
+
+static const char *TAG = "receiver_connection";
+static const int RECEIVER_CIPHERSUITES[] = {
+    MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+    0,
+};
+
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+    uint32_t sample_count;
+} pcm1_header_t;
+
+typedef struct __attribute__((packed)) {
+    char magic[4];
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+    uint32_t sample_count;
+    uint32_t pre_trigger_samples;
+    float trigger_score;
+    float trigger_threshold;
+    uint32_t inference_duration_us;
+    uint32_t sequence;
+} pcm2_header_t;
+
+static void set_error(char *error, size_t error_size, const char *message)
+{
+    if (error != NULL && error_size > 0) {
+        snprintf(error, error_size, "%s", message == NULL ? "" : message);
+    }
+}
+
+static bool txt_equals(const mdns_result_t *result, const char *key, const char *expected)
+{
+    for (size_t index = 0; result != NULL && index < result->txt_count; ++index) {
+        size_t value_length = result->txt_value_len == NULL ?
+            (result->txt[index].value == NULL ? 0 : strlen(result->txt[index].value)) :
+            result->txt_value_len[index];
+        if (result->txt[index].key != NULL && strcmp(result->txt[index].key, key) == 0 &&
+            result->txt[index].value != NULL && strlen(expected) == value_length &&
+            memcmp(result->txt[index].value, expected, value_length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool txt_copy(const mdns_result_t *result, const char *key, char *output, size_t output_size)
+{
+    for (size_t index = 0; result != NULL && index < result->txt_count; ++index) {
+        size_t value_length = result->txt_value_len == NULL ?
+            (result->txt[index].value == NULL ? 0 : strlen(result->txt[index].value)) :
+            result->txt_value_len[index];
+        if (result->txt[index].key != NULL && strcmp(result->txt[index].key, key) == 0 &&
+            result->txt[index].value != NULL && value_length > 0 && value_length < output_size) {
+            memcpy(output, result->txt[index].value, value_length);
+            output[value_length] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const char *address, uint16_t port)
+{
+    psk_hint_key_t psk = {
+        .key = credentials->psk,
+        .key_size = sizeof(credentials->psk),
+        .hint = credentials->identity,
+    };
+    esp_tls_cfg_t config = {
+        .timeout_ms = 7000,
+        .psk_hint_key = &psk,
+        .ciphersuites_list = RECEIVER_CIPHERSUITES,
+        .tls_version = ESP_TLS_VER_TLS_1_2,
+    };
+
+    ESP_LOGI(
+        TAG,
+        "Opening TLS connection to %s:%u; internal_free=%u internal_largest=%u spiram_free=%u",
+        address,
+        port,
+        (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    esp_tls_t *tls = esp_tls_init();
+
+    if (tls == NULL) {
+        return NULL;
+    }
+    if (esp_tls_conn_new_sync(address, strlen(address), port, &config, tls) != 1) {
+        ESP_LOGE(
+            TAG,
+            "TLS connection failed; internal_free=%u internal_largest=%u spiram_free=%u",
+            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
+    return tls;
+}
+
+static bool tls_write_all(esp_tls_t *tls, const void *data, size_t length)
+{
+    const uint8_t *cursor = data;
+    while (length > 0) {
+        ssize_t written = esp_tls_conn_write(tls, cursor, length);
+        if (written <= 0) {
+            return false;
+        }
+        cursor += written;
+        length -= (size_t) written;
+    }
+    return true;
+}
+
+static bool tls_read_exact(esp_tls_t *tls, void *data, size_t length)
+{
+    uint8_t *cursor = data;
+    while (length > 0) {
+        ssize_t received = esp_tls_conn_read(tls, cursor, length);
+        if (received <= 0) {
+            return false;
+        }
+        cursor += received;
+        length -= (size_t) received;
+    }
+    return true;
+}
+
+static esp_tls_t *connect_for_upload(
+    receiver_credentials_t *credentials,
+    char *error,
+    size_t error_size)
+{
+    esp_tls_t *tls = connect_tls(credentials, credentials->last_address, credentials->port);
+    if (tls != NULL) {
+        return tls;
+    }
+
+    if (receiver_connection_ping(credentials, error, error_size) != ESP_OK) {
+        return NULL;
+    }
+    return connect_tls(credentials, credentials->last_address, credentials->port);
+}
+
+static bool ping_address(const receiver_credentials_t *credentials, const char *address, uint16_t port)
+{
+    static const char request[] = "CMP1";
+    char response[4];
+    esp_tls_t *tls = connect_tls(credentials, address, port);
+    if (tls == NULL) {
+        return false;
+    }
+    bool valid = tls_write_all(tls, request, sizeof(request) - 1U) &&
+        tls_read_exact(tls, response, sizeof(response)) && memcmp(response, "CMO1", 4) == 0;
+    esp_tls_conn_destroy(tls);
+    return valid;
+}
+
+static bool result_address(const mdns_result_t *result, char *address, size_t address_size)
+{
+    for (mdns_ip_addr_t *item = result == NULL ? NULL : result->addr; item != NULL; item = item->next) {
+        if (item->addr.type == ESP_IPADDR_TYPE_V4) {
+            snprintf(address, address_size, IPSTR, IP2STR(&item->addr.u_addr.ip4));
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t discover_and_validate(receiver_credentials_t *credentials, char *error, size_t error_size)
+{
+    mdns_result_t *results = NULL;
+    esp_err_t result = mdns_query_ptr("_cry-monitor", "_tcp", 4000, 8, &results);
+    if (result != ESP_OK) {
+        set_error(error, error_size, "mDNS receiver discovery failed");
+        return result;
+    }
+
+    result = ESP_ERR_NOT_FOUND;
+    for (mdns_result_t *candidate = results; candidate != NULL; candidate = candidate->next) {
+        char receiver_id[RECEIVER_UUID_MAX_LENGTH + 1] = {0};
+        char address[RECEIVER_ADDRESS_MAX_LENGTH + 1] = {0};
+        if (!txt_equals(candidate, "security", "tls-psk-v1") ||
+            !txt_equals(candidate, "protocol", "cm1") ||
+            !txt_equals(candidate, "version", "1") ||
+            !txt_copy(candidate, "receiver_id", receiver_id, sizeof(receiver_id)) ||
+            !result_address(candidate, address, sizeof(address)) || candidate->port == 0) {
+            continue;
+        }
+        if (credentials->receiver_id[0] != '\0' && strcmp(credentials->receiver_id, receiver_id) != 0) {
+            continue;
+        }
+        ESP_LOGI(TAG, "Validating receiver %s at %s:%u", receiver_id, address, candidate->port);
+        if (!ping_address(credentials, address, candidate->port)) {
+            continue;
+        }
+        snprintf(credentials->receiver_id, sizeof(credentials->receiver_id), "%s", receiver_id);
+        snprintf(credentials->last_address, sizeof(credentials->last_address), "%s", address);
+        credentials->port = candidate->port;
+        credentials->valid = true;
+        result = ESP_OK;
+        break;
+    }
+    mdns_query_results_free(results);
+    if (result != ESP_OK) {
+        set_error(error, error_size, "No compatible receiver accepted the pairing code");
+    }
+    return result;
+}
+
+static esp_err_t ensure_mdns(void)
+{
+    static bool initialized = false;
+    if (initialized) {
+        return ESP_OK;
+    }
+    esp_err_t result = mdns_init();
+    if (result == ESP_OK || result == ESP_ERR_INVALID_STATE) {
+        initialized = true;
+        return ESP_OK;
+    }
+    return result;
+}
+
+esp_err_t receiver_connection_validate(receiver_credentials_t *credentials, char *error, size_t error_size)
+{
+    if (credentials == NULL || credentials->identity[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    set_error(error, error_size, NULL);
+    ESP_LOGI(TAG, "Discovering a receiver for identity %s", credentials->identity);
+    esp_err_t result = ensure_mdns();
+    if (result != ESP_OK) {
+        set_error(error, error_size, "Failed to initialize mDNS discovery");
+        return result;
+    }
+    return discover_and_validate(credentials, error, error_size);
+}
+
+esp_err_t receiver_connection_ping(receiver_credentials_t *credentials, char *error, size_t error_size)
+{
+    if (credentials == NULL || !credentials->valid) {
+        set_error(error, error_size, "Receiver pairing is missing");
+        return ESP_ERR_INVALID_STATE;
+    }
+    set_error(error, error_size, NULL);
+    if (credentials->last_address[0] != '\0' && credentials->port != 0 &&
+        ping_address(credentials, credentials->last_address, credentials->port)) {
+        return ESP_OK;
+    }
+    ESP_RETURN_ON_ERROR(ensure_mdns(), TAG, "Failed to initialize mDNS");
+    esp_err_t result = discover_and_validate(credentials, error, error_size);
+    if (result == ESP_OK) {
+        receiver_credentials_save(credentials);
+    }
+    return result;
+}
+
+esp_err_t receiver_connection_send_pcm1(
+    receiver_credentials_t *credentials,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const int16_t *first_segment,
+    size_t first_segment_samples,
+    const int16_t *second_segment,
+    size_t second_segment_samples,
+    char *error,
+    size_t error_size)
+{
+    pcm1_header_t header = {
+        .magic = {'P', 'C', 'M', '1'},
+        .sample_rate = sample_rate,
+        .channels = channels,
+        .bits_per_sample = bits_per_sample,
+        .sample_count = first_segment_samples + second_segment_samples,
+    };
+    if (credentials == NULL || !credentials->valid ||
+        (first_segment_samples > 0 && first_segment == NULL) ||
+        (second_segment_samples > 0 && second_segment == NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_tls_t *tls = connect_for_upload(credentials, error, error_size);
+    if (tls == NULL) {
+        set_error(error, error_size, "TLS connection to receiver failed");
+        return ESP_FAIL;
+    }
+
+    bool sent = tls_write_all(tls, &header, sizeof(header)) &&
+        tls_write_all(tls, first_segment, first_segment_samples * sizeof(*first_segment)) &&
+        tls_write_all(tls, second_segment, second_segment_samples * sizeof(*second_segment));
+    esp_tls_conn_destroy(tls);
+    if (!sent) {
+        set_error(error, error_size, "TLS PCM upload failed");
+        return ESP_FAIL;
+    }
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}
+
+
+esp_err_t receiver_connection_send_pcm2(
+    receiver_credentials_t *credentials,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t pre_trigger_samples,
+    float trigger_score,
+    float trigger_threshold,
+    uint32_t inference_duration_us,
+    uint32_t sequence,
+    char *error,
+    size_t error_size)
+{
+    if (credentials == NULL || !credentials->valid || samples == NULL || sample_count == 0 ||
+        sample_count > UINT32_MAX || pre_trigger_samples > sample_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    pcm2_header_t header = {
+        .magic = {'P', 'C', 'M', '2'},
+        .sample_rate = sample_rate,
+        .channels = channels,
+        .bits_per_sample = bits_per_sample,
+        .sample_count = (uint32_t) sample_count,
+        .pre_trigger_samples = pre_trigger_samples,
+        .trigger_score = trigger_score,
+        .trigger_threshold = trigger_threshold,
+        .inference_duration_us = inference_duration_us,
+        .sequence = sequence,
+    };
+
+    esp_tls_t *tls = connect_for_upload(credentials, error, error_size);
+    if (tls == NULL) {
+        set_error(error, error_size, "TLS connection to receiver failed");
+        return ESP_FAIL;
+    }
+
+    bool sent = tls_write_all(tls, &header, sizeof(header)) &&
+        tls_write_all(tls, samples, sample_count * sizeof(*samples));
+    esp_tls_conn_destroy(tls);
+    if (!sent) {
+        set_error(error, error_size, "TLS PCM upload failed");
+        return ESP_FAIL;
+    }
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}

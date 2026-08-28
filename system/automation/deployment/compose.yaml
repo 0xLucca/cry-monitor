@@ -1,0 +1,144 @@
+name: cry-monitor
+
+services:
+  init:
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/init/Dockerfile
+    command: ["ensure"]
+    restart: "no"
+    volumes:
+      - ${CRY_SECRETS_DIR:-./data/secrets}:/state/secrets
+      - ${CRY_DATA_DIR:-./data/cry-monitor}:/state/cry-data
+      - ${MOSQUITTO_DATA_DIR:-./data/mosquitto}:/state/mosquitto-data
+
+  mosquitto:
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/mosquitto/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    expose:
+      - "1883"
+    volumes:
+      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+      - ${MOSQUITTO_DATA_DIR:-./data/mosquitto}:/mosquitto/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mosquitto_pub -h 127.0.0.1 -p 1883
+          -u "$$(cat /run/cry-monitor-secrets/receiver-mqtt.username)"
+          -P "$$(cat /run/cry-monitor-secrets/receiver-mqtt.password)"
+          -t 'nursery/v1/system/healthcheck/availability'
+          -m online >/dev/null 2>&1
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  receiver:
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/receiver/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      mosquitto:
+        condition: service_healthy
+    expose:
+      - "3333"
+    environment:
+      CRY_RECEIVER_PORT: "3333"
+      CRY_SENSITIVITY: ${CRY_SENSITIVITY:-balanced}
+      CRY_EPISODE_GAP_SECONDS: ${CRY_EPISODE_GAP_SECONDS:-15}
+      CRY_ROOM_ID: ${CRY_ROOM_ID:-nursery}
+      CRY_SENSOR_NODE: ${CRY_SENSOR_NODE:-nursery-esp32-01}
+      CRY_PROCESSING_NODE: ${CRY_PROCESSING_NODE:-raspberry-pi-01}
+      CRY_SAVE_AUDIO: ${CRY_SAVE_AUDIO:-true}
+      CRY_MQTT_USERNAME_FILE: /run/cry-monitor-secrets/receiver-mqtt.username
+      CRY_MQTT_PASSWORD_FILE: /run/cry-monitor-secrets/receiver-mqtt.password
+    volumes:
+      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+      - ${CRY_DATA_DIR:-./data/cry-monitor}:/var/lib/cry-monitor
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import socket;
+          connection = socket.create_connection(('127.0.0.1', 3333), timeout=3);
+          connection.sendall(b'CMP1');
+          assert connection.recv(4) == b'CMO1';
+          connection.close()
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+
+  tls-gateway:
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/tls-gateway/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      receiver:
+        condition: service_healthy
+    ports:
+      - "${CRY_RECEIVER_BIND_ADDRESS:-0.0.0.0}:${CRY_RECEIVER_PORT:-3333}:3333"
+    volumes:
+      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/stunnel
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  discovery:
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/discovery/Dockerfile
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      tls-gateway:
+        condition: service_started
+    environment:
+      CRY_RECEIVER_PORT: ${CRY_RECEIVER_PORT:-3333}
+      CRY_MDNS_INTERFACE: ${CRY_MDNS_INTERFACE:-}
+    volumes:
+      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    ports:
+      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_PORT:-8123}:8123"
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${HOME_ASSISTANT_CONFIG_DIR:-./data/homeassistant}:/config
+
+networks:
+  default:
+    name: cry-monitor-local
+    driver: bridge

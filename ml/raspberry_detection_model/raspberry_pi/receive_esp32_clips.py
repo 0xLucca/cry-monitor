@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import socket
-import struct
 import sys
 import time
 import wave
@@ -29,6 +28,12 @@ from cry_event_service import (
     MqttOutboxWorker,
     mqtt_credentials_from_environment,
 )
+from receiver_protocol import (
+    CONNECTIVITY_REQUEST,
+    CONNECTIVITY_RESPONSE,
+    receive_clip,
+    receive_exact,
+)
 
 CLASSIFIER_RUNTIME = (
     Path(__file__).resolve().parents[2]
@@ -43,89 +48,6 @@ from run_cry_type_classifier import (  # noqa: E402
     DEFAULT_MODEL as DEFAULT_TYPE_MODEL,
     CryTypeClassifier,
 )
-
-PCM1_HEADER_FORMAT = "<4sIHHI"
-PCM1_HEADER_SIZE = struct.calcsize(PCM1_HEADER_FORMAT)
-PCM2_HEADER_FORMAT = "<4sIHHIIffII"
-PCM2_HEADER_SIZE = struct.calcsize(PCM2_HEADER_FORMAT)
-MAX_CLIP_SECONDS = 30
-
-
-def receive_exact(connection: socket.socket, length: int) -> bytes:
-    payload = bytearray()
-    while len(payload) < length:
-        chunk = connection.recv(length - len(payload))
-        if not chunk:
-            raise RuntimeError(
-                f"Connection closed after {len(payload)} of {length} bytes"
-            )
-        payload.extend(chunk)
-    return bytes(payload)
-
-
-def receive_clip(connection: socket.socket) -> tuple[dict[str, Any], bytes]:
-    magic = receive_exact(connection, 4)
-    if magic == b"PCM1":
-        header = magic + receive_exact(connection, PCM1_HEADER_SIZE - 4)
-        (
-            _,
-            sample_rate,
-            channels,
-            bits_per_sample,
-            sample_count,
-        ) = struct.unpack(PCM1_HEADER_FORMAT, header)
-        metadata: dict[str, Any] = {
-            "protocol": "PCM1",
-            "sample_rate_hz": sample_rate,
-            "channels": channels,
-            "bits_per_sample": bits_per_sample,
-            "sample_count": sample_count,
-        }
-    elif magic == b"PCM2":
-        header = magic + receive_exact(connection, PCM2_HEADER_SIZE - 4)
-        (
-            _,
-            sample_rate,
-            channels,
-            bits_per_sample,
-            sample_count,
-            pre_trigger_samples,
-            esp32_trigger_score,
-            esp32_trigger_threshold,
-            esp32_inference_duration_us,
-            sequence,
-        ) = struct.unpack(PCM2_HEADER_FORMAT, header)
-        metadata = {
-            "protocol": "PCM2",
-            "sample_rate_hz": sample_rate,
-            "channels": channels,
-            "bits_per_sample": bits_per_sample,
-            "sample_count": sample_count,
-            "pre_trigger_samples": pre_trigger_samples,
-            "esp32_trigger_score": esp32_trigger_score,
-            "esp32_trigger_threshold": esp32_trigger_threshold,
-            "esp32_inference_duration_us": esp32_inference_duration_us,
-            "sequence": sequence,
-        }
-    else:
-        raise RuntimeError(f"Unsupported clip header {magic!r}")
-
-    if sample_rate != SOURCE_SAMPLE_RATE:
-        raise RuntimeError(
-            f"Expected {SOURCE_SAMPLE_RATE} Hz audio, received {sample_rate} Hz"
-        )
-    if channels != 1:
-        raise RuntimeError(f"Expected mono audio, received {channels} channels")
-    if bits_per_sample != 16:
-        raise RuntimeError(f"Expected PCM16 audio, received {bits_per_sample} bits")
-    if sample_count <= 0 or sample_count > sample_rate * MAX_CLIP_SECONDS:
-        raise RuntimeError(f"Invalid sample count: {sample_count}")
-
-    payload_size = sample_count * channels * (bits_per_sample // 8)
-    payload = receive_exact(connection, payload_size)
-    metadata["duration_seconds"] = sample_count / sample_rate
-    return metadata, payload
-
 
 def pcm16_to_float32(payload: bytes) -> np.ndarray:
     return np.frombuffer(payload, dtype="<i2").astype(np.float32) / np.float32(
@@ -163,6 +85,7 @@ def classify_clip(
     output_dir: Path,
     event_log_path: Path,
     save_audio: bool,
+    event_store: EventStore | None = None,
 ) -> dict[str, Any]:
     received_at = datetime.now(timezone.utc)
     stem = output_stem(esp32_metadata, received_at)
@@ -174,11 +97,19 @@ def classify_clip(
 
     waveform = pcm16_to_float32(payload)
     result = detector.score(waveform)
-    type_result = (
-        type_classifier.classify(waveform)
-        if result["cry_detected"] and type_classifier is not None
-        else None
-    )
+    type_result = None
+    if not result["cry_detected"]:
+        type_status = "skipped_binary_not_cry"
+    elif type_classifier is None:
+        type_status = "skipped_classifier_disabled"
+    elif (
+        event_store is not None
+        and not event_store.needs_initial_type_classification(received_at)
+    ):
+        type_status = "skipped_active_episode"
+    else:
+        type_result = type_classifier.classify(waveform)
+        type_status = "classified_initial_episode_clip"
     record = {
         "received_at_utc": received_at.isoformat(),
         "client": {"host": client_address[0], "port": client_address[1]},
@@ -188,6 +119,7 @@ def classify_clip(
         "esp32": esp32_metadata,
         "raspberry_detector": result,
         "cry_type_classifier": type_result,
+        "cry_type_status": type_status,
     }
     metadata_path.write_text(
         json.dumps(record, indent=2, sort_keys=True) + "\n",
@@ -240,7 +172,10 @@ def display_event(record: dict[str, Any]) -> None:
         )
         print(f"  type_probabilities {probabilities}", flush=True)
     else:
-        print("  cry_type skipped (binary detector did not confirm cry)", flush=True)
+        print(
+            f"  cry_type {record.get('cry_type_status', 'skipped')}",
+            flush=True,
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -401,7 +336,17 @@ def main() -> int:
                 with connection:
                     connection.settimeout(args.socket_timeout)
                     try:
-                        esp32_metadata, payload = receive_clip(connection)
+                        magic = receive_exact(connection, 4)
+                        if magic == CONNECTIVITY_REQUEST:
+                            connection.sendall(CONNECTIVITY_RESPONSE)
+                            print(
+                                "Connectivity check accepted "
+                                f"client={client_address[0]}:{client_address[1]}",
+                                flush=True,
+                            )
+                            continue
+
+                        esp32_metadata, payload = receive_clip(connection, magic)
                         record = classify_clip(
                             detector=detector,
                             type_classifier=type_classifier,
@@ -411,6 +356,7 @@ def main() -> int:
                             output_dir=output_dir,
                             event_log_path=event_log_path,
                             save_audio=not args.no_save_audio,
+                            event_store=event_store,
                         )
                         display_event(record)
                         if event_store is not None:

@@ -12,3 +12,5 @@ Select an experiment from the repository root with `system/sensor-node/scripts/p
 [Train and export the models](ml/README.md).
 
 [Repeat the firmware and audio experiments](system/sensor-node/prototypes/README.md).
+
+[Set up the Raspberry Pi receiver and Home Assistant](system/automation/deployment/README.md).

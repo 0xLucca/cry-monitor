@@ -33,6 +33,19 @@
 #define SENSOR_NODE_LOW_POWER_TRIGGER 0
 #endif
 
+#ifndef SENSOR_NODE_SECURE_CONNECTIVITY
+#define SENSOR_NODE_SECURE_CONNECTIVITY 0
+#endif
+
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+extern "C" {
+#include "modules/provisioning_reset_button/provisioning_reset_button.h"
+#include "modules/receiver_connection/receiver_connection.h"
+#include "modules/rgb_led/rgb_led.h"
+#include "modules/wifi_provisioning/wifi_provisioning.h"
+}
+#endif
+
 namespace {
 
 constexpr const char *TAG = "audio_ml_live_wifi";
@@ -56,8 +69,13 @@ constexpr size_t kInferenceTaskStackBytes = 12288;
 constexpr TickType_t kAudioReadTimeoutTicks = pdMS_TO_TICKS(1000);
 constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+constexpr int kWifiDhcpTimeoutMs = 15000;
+#endif
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 constexpr int kTriggerSocketTimeoutSeconds = 5;
 constexpr int kTriggerConnectTimeoutSeconds = 3;
+#endif
 constexpr int kRefractoryPeriodMs = 4000;
 constexpr float kTriggerThreshold = MODEL_RUNNER_RECOMMENDED_THRESHOLD;
 constexpr float kMinimumWindowRms = 0.0002f;
@@ -71,11 +89,11 @@ constexpr int kPowerStatusIntervalMs = 1000;
 constexpr size_t kPowerTaskStackBytes = 4096;
 #endif
 
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 constexpr const char *kWifiSsid = "";
 constexpr const char *kWifiPassword = "";
 constexpr const char *kServerHost = "192.0.2.1";
 constexpr int kServerPort = 3333;
-
 constexpr EventBits_t kWifiConnectedBit = BIT0;
 
 typedef struct __attribute__((packed)) {
@@ -92,9 +110,14 @@ typedef struct __attribute__((packed)) {
 } trigger_clip_header_t;
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
+#else
+constexpr gpio_num_t kStatusLedGpio = GPIO_NUM_48;
+static wifi_provisioning_t s_wifi_provisioning = {};
+static receiver_credentials_t s_receiver_credentials = {};
+#endif
 static TaskHandle_t s_inference_task_handle = NULL;
 static audio_capture_t s_capture = {};
-static int16_t s_inference_window[kInferenceWindowSamples];
+static int16_t *s_inference_window = nullptr;
 static int16_t *s_processing_window = nullptr;
 static int16_t *s_snapshot_windows[2] = {nullptr, nullptr};
 static uint64_t s_snapshot_end_samples[2] = {0, 0};
@@ -118,7 +141,9 @@ static portMUX_TYPE s_sound_trigger_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_pending_sound_pulses = 0;
 static volatile bool s_pipeline_busy = false;
 static size_t s_trigger_pre_samples = 0;
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 static bool s_wifi_should_run = false;
+#endif
 #endif
 
 static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
@@ -138,6 +163,10 @@ static void *allocate_buffer(size_t size_bytes, uint32_t caps, const char *name)
 
 static esp_err_t allocate_runtime_buffers(void)
 {
+    s_inference_window = (int16_t *) allocate_buffer(
+        kInferenceWindowSamples * sizeof(int16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        "inference_window");
     s_processing_window = (int16_t *) allocate_buffer(
         kInferenceWindowSamples * sizeof(int16_t),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
@@ -159,11 +188,13 @@ static esp_err_t allocate_runtime_buffers(void)
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
         "history_ring");
 
-    if (s_processing_window == nullptr || s_snapshot_windows[0] == nullptr ||
-        s_snapshot_windows[1] == nullptr || s_trigger_clip == nullptr ||
-        s_history_ring == nullptr) {
+    if (s_inference_window == nullptr || s_processing_window == nullptr ||
+        s_snapshot_windows[0] == nullptr || s_snapshot_windows[1] == nullptr ||
+        s_trigger_clip == nullptr || s_history_ring == nullptr) {
         return ESP_ERR_NO_MEM;
     }
+
+    memset(s_inference_window, 0, kInferenceWindowSamples * sizeof(int16_t));
 
     return ESP_OK;
 }
@@ -235,10 +266,26 @@ static void print_low_power_boot_reason(void)
     const uint32_t ext1_mask = 1UL << ESP_SLEEP_WAKEUP_EXT1;
 
     if ((wake_causes & ext1_mask) != 0) {
+        const uint64_t wake_gpio_mask = esp_sleep_get_ext1_wakeup_status();
+        const bool sound_trigger_woke =
+            (wake_gpio_mask & (1ULL << kSoundTriggerGpio)) != 0;
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+        const bool reset_button_woke =
+            (wake_gpio_mask & (1ULL << SENSOR_NODE_RESET_BUTTON_GPIO)) != 0;
+        const char *source = sound_trigger_woke && reset_button_woke
+            ? "SOUND_TRIGGER_AND_RESET_BUTTON"
+            : sound_trigger_woke
+                ? "SOUND_TRIGGER"
+                : reset_button_woke ? "RESET_BUTTON" : "UNKNOWN_EXT1_GPIO";
+#else
+        const char *source = sound_trigger_woke
+            ? "SOUND_TRIGGER"
+            : "UNKNOWN_EXT1_GPIO";
+#endif
         printf(
-            "STATUS:WAKE SOURCE:SOUND_TRIGGER GPIO:%d WAKE_GPIO_MASK:0x%016" PRIx64 "\n",
-            (int) kSoundTriggerGpio,
-            esp_sleep_get_ext1_wakeup_status());
+            "STATUS:WAKE SOURCE:%s WAKE_GPIO_MASK:0x%016" PRIx64 "\n",
+            source,
+            wake_gpio_mask);
     } else {
         printf(
             "STATUS:BOOT SOURCE:POWER_ON_OR_RESET GPIO:%d WAKE_CAUSES:0x%08" PRIx32 "\n",
@@ -252,30 +299,49 @@ static bool sleep_was_interrupted(void)
     const uint32_t pulses = take_pending_sound_pulses();
     const bool output_high = gpio_get_level(kSoundTriggerGpio) != 0;
     const bool busy = pipeline_is_busy();
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+    const bool reset_button_released =
+        gpio_get_level((gpio_num_t) SENSOR_NODE_RESET_BUTTON_GPIO) != 0;
+#else
+    const bool reset_button_released = true;
+#endif
 
-    if (pulses == 0 && output_high && !busy) {
+    if (pulses == 0 && output_high && reset_button_released && !busy) {
         return false;
     }
 
     printf(
         "STATUS:SLEEP_CANCELLED REASON:NEW_ACTIVITY PULSES:%" PRIu32
-        " OUTPUT:%s PIPELINE_BUSY:%s\n",
+        " OUTPUT:%s RESET_BUTTON_RELEASED:%s PIPELINE_BUSY:%s\n",
         pulses,
         output_high ? "true" : "false",
+        reset_button_released ? "true" : "false",
         busy ? "true" : "false");
     return true;
 }
 
 static bool try_enter_deep_sleep(void)
 {
+    uint64_t wake_mask = 1ULL << kSoundTriggerGpio;
+#if SENSOR_NODE_SECURE_CONNECTIVITY && SENSOR_NODE_RESET_BUTTON_DEEP_SLEEP_WAKE
+    wake_mask |= 1ULL << SENSOR_NODE_RESET_BUTTON_GPIO;
+#endif
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(
-        1ULL << kSoundTriggerGpio,
+        wake_mask,
         ESP_EXT1_WAKEUP_ANY_LOW));
 
+#if SENSOR_NODE_SECURE_CONNECTIVITY && SENSOR_NODE_RESET_BUTTON_DEEP_SLEEP_WAKE
+    printf(
+        "STATUS:PREPARING_SLEEP REASON:NO_ACTIVITY_FOR_%d_MS WAKE_ON:GPIO%d_OR_GPIO%d_LOW\n",
+        kQuietTimeoutMs,
+        (int) kSoundTriggerGpio,
+        SENSOR_NODE_RESET_BUTTON_GPIO);
+#else
     printf(
         "STATUS:PREPARING_SLEEP REASON:NO_ACTIVITY_FOR_%d_MS WAKE_ON:GPIO%d_LOW\n",
         kQuietTimeoutMs,
         (int) kSoundTriggerGpio);
+#endif
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(100));
 
@@ -283,10 +349,18 @@ static bool try_enter_deep_sleep(void)
         return false;
     }
 
+#if SENSOR_NODE_SECURE_CONNECTIVITY && SENSOR_NODE_RESET_BUTTON_DEEP_SLEEP_WAKE
+    printf(
+        "STATUS:SLEEP REASON:NO_ACTIVITY_FOR_%d_MS WAKE_ON:GPIO%d_OR_GPIO%d_LOW\n",
+        kQuietTimeoutMs,
+        (int) kSoundTriggerGpio,
+        SENSOR_NODE_RESET_BUTTON_GPIO);
+#else
     printf(
         "STATUS:SLEEP REASON:NO_ACTIVITY_FOR_%d_MS WAKE_ON:GPIO%d_LOW\n",
         kQuietTimeoutMs,
         (int) kSoundTriggerGpio);
+#endif
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(20));
 
@@ -316,6 +390,12 @@ static void power_monitor_task(void *argument)
         const int64_t now_us = esp_timer_get_time();
         const uint32_t pulses = take_pending_sound_pulses();
         const bool output_high = gpio_get_level(kSoundTriggerGpio) != 0;
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+        const bool reset_button_released =
+            gpio_get_level((gpio_num_t) SENSOR_NODE_RESET_BUTTON_GPIO) != 0;
+#else
+        const bool reset_button_released = true;
+#endif
 
         if (pulses > 0 || !output_high) {
             last_activity_us = now_us;
@@ -340,7 +420,7 @@ static void power_monitor_task(void *argument)
             last_status_us = now_us;
         }
 
-        if (output_high &&
+        if (output_high && reset_button_released &&
             quiet_us >= (int64_t) kQuietTimeoutMs * 1000LL &&
             !pipeline_is_busy()) {
             if (!try_enter_deep_sleep()) {
@@ -352,6 +432,7 @@ static void power_monitor_task(void *argument)
 }
 #endif
 
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 static void wifi_event_handler(
     void *arg,
     esp_event_base_t event_base,
@@ -421,11 +502,12 @@ static void init_wifi(void)
 }
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-static void start_wifi_for_upload(void)
+static bool start_wifi_for_upload(void)
 {
     s_wifi_should_run = true;
     print_status("WIFI_RADIO_STARTING");
     ESP_ERROR_CHECK(esp_wifi_start());
+    return true;
 }
 
 static void stop_wifi_after_upload(void)
@@ -453,6 +535,33 @@ static bool wait_for_wifi_connection(TickType_t timeout_ticks)
     return (bits & kWifiConnectedBit) != 0;
 }
 
+#else
+
+static bool start_wifi_for_upload(void)
+{
+    print_status("WIFI_RADIO_STARTING");
+    esp_err_t result = wifi_provisioning_connect_saved(&s_wifi_provisioning);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start provisioned Wi-Fi: %s", esp_err_to_name(result));
+        return false;
+    }
+    return true;
+}
+
+static void stop_wifi_after_upload(void)
+{
+    wifi_station_stop_driver(&s_wifi_provisioning.station);
+    print_status("WIFI_RADIO_OFF");
+}
+
+static bool wait_for_wifi_connection(TickType_t timeout_ticks)
+{
+    return wifi_station_wait_until_connected(&s_wifi_provisioning.station, timeout_ticks);
+}
+
+#endif
+
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 static bool send_all(int sock, const void *data, size_t length)
 {
     const uint8_t *cursor = (const uint8_t *) data;
@@ -470,6 +579,7 @@ static bool send_all(int sock, const void *data, size_t length)
 
     return true;
 }
+#endif
 
 static void slide_window_append(const int16_t *samples, size_t sample_count)
 {
@@ -639,6 +749,7 @@ static void capture_task(void *arg)
     }
 }
 
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
 static int connect_to_receiver(void)
 {
     struct addrinfo hints = {};
@@ -714,9 +825,11 @@ static int connect_to_receiver(void)
     freeaddrinfo(address_info);
     return -1;
 }
+#endif
 
 static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result_t *result)
 {
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
     trigger_clip_header_t header = {
         .magic = {'P', 'C', 'M', '2'},
         .sample_rate = kSampleRateHz,
@@ -733,21 +846,69 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
         .inference_duration_us = (uint32_t) result->duration_us,
         .sequence = sequence,
     };
+#endif
     bool sent_successfully = false;
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-    start_wifi_for_upload();
+    if (!start_wifi_for_upload()) {
+        return false;
+    }
+
+    // Starting the radio, associating with the AP, and obtaining a DHCP lease
+    // are a separate phase from connecting to the receiver. Do not consume the
+    // receiver retry budget while the station is still waiting for an IP.
+    if (!wait_for_wifi_connection(pdMS_TO_TICKS(kWifiDhcpTimeoutMs))) {
+        ESP_LOGE(
+            TAG,
+            "Trigger %lu did not obtain a Wi-Fi address within %d ms",
+            (unsigned long) sequence,
+            kWifiDhcpTimeoutMs);
+        stop_wifi_after_upload();
+        return false;
+    }
 #endif
 
     for (int attempt = 1; attempt <= kTriggerConnectAttempts; ++attempt) {
-        int sock = -1;
-
+#if !SENSOR_NODE_LOW_POWER_TRIGGER
         if (!wait_for_wifi_connection(pdMS_TO_TICKS(1000))) {
             ESP_LOGW(TAG, "Trigger %lu waiting for Wi-Fi before upload attempt %d", (unsigned long) sequence, attempt);
             vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
             continue;
         }
+#endif
 
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+        char error[128] = {};
+        esp_err_t send_result = receiver_connection_send_pcm2(
+            &s_receiver_credentials,
+            kSampleRateHz,
+            kChannelCount,
+            kBitsPerSample,
+            s_trigger_clip,
+            kClipSampleCount,
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+            s_trigger_pre_samples,
+#else
+            kPreTriggerSamples,
+#endif
+            result->output_score,
+            kTriggerThreshold,
+            (uint32_t) result->duration_us,
+            sequence,
+            error,
+            sizeof(error));
+        if (send_result == ESP_OK) {
+            sent_successfully = true;
+            break;
+        }
+        ESP_LOGW(
+            TAG,
+            "Secure trigger upload attempt %d failed: %s",
+            attempt,
+            error[0] == '\0' ? esp_err_to_name(send_result) : error);
+        vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
+#else
+        int sock = -1;
         sock = connect_to_receiver();
         if (sock < 0) {
             vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
@@ -785,6 +946,7 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
         close(sock);
         sent_successfully = true;
         break;
+#endif
     }
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
@@ -880,6 +1042,20 @@ static void inference_task(void *arg)
     feature_quantizer_stats_t stats = {};
     model_runner_result_t result = {};
 
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+    ESP_LOGI(
+        TAG,
+        "Live trigger ready: model=%s model_bytes=%u tensor_arena=%u threshold=%.3f "
+        "consecutive_windows=%d min_window_rms=%.6f refractory_ms=%d receiver_id=%s security=tls-psk-v1",
+        kModelVersion,
+        (unsigned) model_runner_model_size(),
+        (unsigned) model_runner_tensor_arena_size(),
+        kTriggerThreshold,
+        kTriggerConsecutiveWindows,
+        kMinimumWindowRms,
+        kRefractoryPeriodMs,
+        s_receiver_credentials.receiver_id);
+#else
     ESP_LOGI(
         TAG,
         "Live trigger ready: model=%s model_bytes=%u tensor_arena=%u threshold=%.3f "
@@ -893,6 +1069,7 @@ static void inference_task(void *arg)
         kRefractoryPeriodMs,
         kServerHost,
         kServerPort);
+#endif
     print_status("LISTENING");
 
     while (true) {
@@ -1033,6 +1210,32 @@ extern "C" void app_main(void)
         .dma_frame_count = kDmaFrameCount,
     };
 
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+    bool configured = false;
+    esp_err_t nvs_result = nvs_flash_init();
+    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_result = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_result);
+
+    rgb_led_init(kStatusLedGpio, 1);
+    ESP_ERROR_CHECK(wifi_provisioning_init(&s_wifi_provisioning));
+    ESP_ERROR_CHECK(provisioning_reset_button_start(&s_wifi_provisioning));
+    ESP_ERROR_CHECK(wifi_provisioning_prepare(&s_wifi_provisioning, &configured));
+    if (!configured) {
+        print_status("PROVISIONING");
+        ESP_LOGI(TAG, "Waiting for Wi-Fi credentials and receiver pairing in the setup portal");
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    ESP_ERROR_CHECK(wifi_provisioning_get_receiver_credentials(
+        &s_wifi_provisioning,
+        &s_receiver_credentials));
+    print_status("WIFI_RADIO_OFF");
+#endif
+
 #if SENSOR_NODE_LOW_POWER_TRIGGER
     setvbuf(stdout, NULL, _IONBF, 0);
     ESP_ERROR_CHECK(configure_sound_trigger());
@@ -1042,7 +1245,6 @@ extern "C" void app_main(void)
     // missing part of the first one-second model window as leading silence so
     // inference can begin after the first 250 ms hop instead of waiting for a
     // completely filled window.
-    memset(s_inference_window, 0, sizeof(s_inference_window));
     s_window_filled = kInferenceWindowSamples;
 #endif
 
@@ -1062,12 +1264,16 @@ extern "C" void app_main(void)
             0) == pdPASS
             ? ESP_OK
             : ESP_FAIL);
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
     ESP_ERROR_CHECK(nvs_flash_init());
     init_wifi();
+#endif
     ESP_ERROR_CHECK(model_runner_init());
 #else
+#if !SENSOR_NODE_SECURE_CONNECTIVITY
     ESP_ERROR_CHECK(nvs_flash_init());
     init_wifi();
+#endif
     ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
     ESP_ERROR_CHECK(model_runner_init());
     ESP_ERROR_CHECK(

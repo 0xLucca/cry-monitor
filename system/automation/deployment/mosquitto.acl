@@ -1,15 +1,15 @@
 user cry_publisher
-topic write nursery/v1/cry/events
-topic write nursery/v1/cry/state
-topic write nursery/v1/system/raspberry-pi-01/availability
-topic write nursery/v1/notifications/pending/+
-topic read nursery/v1/notifications/ack/+
-topic write nursery/v1/notifications/ack/+
+topic write +/v1/cry/events
+topic write +/v1/cry/state
+topic write +/v1/system/+/availability
+topic write +/v1/notifications/pending/+
+topic read +/v1/notifications/ack/+
+topic write +/v1/notifications/ack/+
 
 user homeassistant
-topic read nursery/v1/cry/events
-topic read nursery/v1/cry/state
-topic read nursery/v1/system/raspberry-pi-01/availability
-topic read nursery/v1/notifications/pending/+
-topic write nursery/v1/notifications/ack/+
+topic read +/v1/cry/events
+topic read +/v1/cry/state
+topic read +/v1/system/+/availability
+topic read +/v1/notifications/pending/+
+topic write +/v1/notifications/ack/+
 topic write homeassistant/status

@@ -17,7 +17,7 @@ static const char *TAG = "provisioning_http";
 static const char *PROVISIONING_PAGE_HTML =
     "<!doctype html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>Sensor Node Setup</title>"
+    "<title>Cry Monitor Setup</title>"
     "<style>"
     "body{font-family:Arial,sans-serif;background:#f5f3ee;color:#1f1b16;margin:0;padding:24px;}"
     "main{max-width:540px;margin:0 auto;background:#fffdf8;border-radius:16px;padding:24px;"
@@ -25,37 +25,40 @@ static const char *PROVISIONING_PAGE_HTML =
     "label{display:block;margin:14px 0 6px;font-weight:600;}select,input,button{width:100%;"
     "padding:12px;border-radius:10px;border:1px solid #c9c0b4;font-size:1rem;box-sizing:border-box;}"
     "button{background:#166534;color:#fff;border:none;font-weight:700;cursor:pointer;margin-top:16px;}"
-    "button.secondary{background:#b91c1c;}small{display:block;margin-top:6px;color:#5b5247;}"
+    "button.secondary{background:#9a3412;}button.danger{background:#b91c1c;}small{display:block;margin-top:6px;color:#5b5247;}"
     "#status,#result{margin-top:16px;padding:12px;border-radius:10px;background:#efe7da;}"
-    "</style></head><body><main><h1>Sensor Node Wi-Fi Setup</h1>"
-    "<p>Connect this device to your local Wi-Fi. You can pick a scanned network or type a hidden SSID manually.</p>"
+    "</style></head><body><main><h1>Cry Monitor Sensor Setup</h1>"
+    "<p>Connect the sensor to Wi-Fi and pair it with the receiver. This fixed-password setup network is for laboratory use only.</p>"
     "<div id='status'>Loading status...</div>"
     "<label for='networks'>Nearby networks</label><select id='networks'><option value=''>Manual entry</option></select>"
     "<small>The list refreshes from the ESP32 scan cache.</small>"
     "<form id='setup-form'>"
     "<label for='ssid'>SSID</label><input id='ssid' name='ssid' maxlength='32' autocomplete='off' required>"
     "<label for='password'>Password</label><input id='password' name='password' type='password' maxlength='63' autocomplete='current-password'>"
-    "<button type='submit'>Save and connect</button></form>"
-    "<button id='reset' class='secondary' type='button'>Clear saved Wi-Fi and reboot</button>"
+    "<label for='pairing'>Receiver pairing code</label><input id='pairing' name='pairing' maxlength='45' autocomplete='off' autocapitalize='characters' spellcheck='false'>"
+    "<small id='pairing-help'>Required on first setup. Hyphens and spaces are optional.</small>"
+    "<button type='submit'>Validate and connect</button></form>"
+    "<button id='wifi-reset' class='secondary' type='button'>Reset Wi-Fi only</button>"
+    "<button id='factory-reset' class='danger' type='button'>Reset Wi-Fi and receiver pairing</button>"
     "<div id='result'>Waiting for input.</div>"
     "<script>"
     "const statusEl=document.getElementById('status');"
     "const resultEl=document.getElementById('result');"
     "const ssidInput=document.getElementById('ssid');"
-    "const networksSelect=document.getElementById('networks');"
+    "const networksSelect=document.getElementById('networks');const pairingInput=document.getElementById('pairing');"
     "async function refreshStatus(){const res=await fetch('/status',{cache:'no-store'});"
-    "const data=await res.json();statusEl.textContent=`Mode: ${data.mode} | Station: ${data.station_state}`+(data.last_error?` | Last error: ${data.last_error}`:'');}"
+    "const data=await res.json();statusEl.textContent=`Mode: ${data.mode} | Station: ${data.station_state} | Pairing: ${data.paired?'paired':'unpaired'}`+(data.receiver_id?` | Receiver: ${data.receiver_id}`:'')+(data.receiver_validation_active?' | Validating receiver...':'')+(data.last_error?` | Last error: ${data.last_error}`:'');pairingInput.required=!data.paired;document.getElementById('pairing-help').textContent=data.paired?'Leave blank to preserve the existing receiver pairing. Enter a new code to replace it.':'Required on first setup. Hyphens and spaces are optional.';}"
     "async function refreshNetworks(){const res=await fetch('/networks',{cache:'no-store'});"
     "const networks=await res.json();networksSelect.innerHTML=\"<option value=''>Manual entry</option>\";"
     "for(const network of networks){const option=document.createElement('option');option.value=network.ssid;"
     "option.textContent=`${network.ssid} (${network.rssi} dBm, ch ${network.channel})`;networksSelect.appendChild(option);}}"
     "networksSelect.addEventListener('change',()=>{if(networksSelect.value){ssidInput.value=networksSelect.value;}});"
     "document.getElementById('setup-form').addEventListener('submit',async(event)=>{event.preventDefault();"
-    "resultEl.textContent='Testing Wi-Fi credentials...';const body=new URLSearchParams({ssid:ssidInput.value,password:document.getElementById('password').value});"
+    "resultEl.textContent='Testing Wi-Fi and receiver pairing...';const normalized=pairingInput.value.toUpperCase().replace(/[-\\s]/g,'');pairingInput.value=normalized.replace(/(.{4})/g,'$1-').replace(/-$/,'');const body=new URLSearchParams({ssid:ssidInput.value,password:document.getElementById('password').value,pairing_code:normalized});"
     "const res=await fetch('/configure',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});"
     "const data=await res.json();resultEl.textContent=data.message||data.error||'Request finished.';await refreshStatus();});"
-    "document.getElementById('reset').addEventListener('click',async()=>{resultEl.textContent='Clearing saved Wi-Fi credentials...';"
-    "const res=await fetch('/reset',{method:'POST'});const data=await res.json();resultEl.textContent=data.message||data.error||'Reset requested.';});"
+    "document.getElementById('wifi-reset').addEventListener('click',async()=>{resultEl.textContent='Clearing Wi-Fi while preserving pairing...';const res=await fetch('/reset/wifi',{method:'POST'});const data=await res.json();resultEl.textContent=data.message||data.error||'Reset requested.';});"
+    "document.getElementById('factory-reset').addEventListener('click',async()=>{if(!confirm('Clear Wi-Fi and receiver pairing?'))return;resultEl.textContent='Clearing all provisioning state...';const res=await fetch('/reset/factory',{method:'POST'});const data=await res.json();resultEl.textContent=data.message||data.error||'Reset requested.';});"
     "refreshStatus();refreshNetworks();setInterval(refreshStatus,4000);setInterval(refreshNetworks,15000);"
     "</script></main></body></html>";
 
@@ -343,8 +346,16 @@ static esp_err_t provisioning_http_status_handler(httpd_req_t *request)
     if (!provisioning_http_append_format(
             &cursor,
             &remaining,
-            ",\"reboot_scheduled\":%s}",
-            status.reboot_scheduled ? "true" : "false")) {
+            ",\"paired\":%s,\"receiver_validation_active\":%s,\"receiver_id\":",
+            status.paired ? "true" : "false",
+            status.receiver_validation_active ? "true" : "false")) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!provisioning_http_append_json_string(&cursor, &remaining, status.receiver_id)) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!provisioning_http_append_format(
+            &cursor, &remaining, ",\"reboot_scheduled\":%s}", status.reboot_scheduled ? "true" : "false")) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -416,9 +427,10 @@ static esp_err_t provisioning_http_configure_handler(httpd_req_t *request)
 {
     wifi_provisioning_t *owner = (wifi_provisioning_t *) request->user_ctx;
     wifi_provisioning_status_t status = {0};
-    char body[256];
+    char body[384];
     char ssid[WIFI_CREDENTIALS_MAX_SSID_LEN + 1] = {0};
     char password[WIFI_CREDENTIALS_MAX_PASSWORD_LEN + 1] = {0};
+    char pairing_code[64] = {0};
     char response[256];
     const char *content_type = NULL;
     esp_err_t result = ESP_OK;
@@ -436,25 +448,28 @@ static esp_err_t provisioning_http_configure_handler(httpd_req_t *request)
             strstr(header_value, "application/json") != NULL) {
             provisioning_http_extract_json_field(body, "ssid", ssid, sizeof(ssid));
             provisioning_http_extract_json_field(body, "password", password, sizeof(password));
+            provisioning_http_extract_json_field(body, "pairing_code", pairing_code, sizeof(pairing_code));
         } else {
             provisioning_http_extract_form_field(body, "ssid", ssid, sizeof(ssid));
             provisioning_http_extract_form_field(body, "password", password, sizeof(password));
+            provisioning_http_extract_form_field(body, "pairing_code", pairing_code, sizeof(pairing_code));
         }
     } else {
         provisioning_http_extract_form_field(body, "ssid", ssid, sizeof(ssid));
         provisioning_http_extract_form_field(body, "password", password, sizeof(password));
+        provisioning_http_extract_form_field(body, "pairing_code", pairing_code, sizeof(pairing_code));
     }
 
     if (ssid[0] == '\0') {
         return provisioning_http_send_json(request, 400, "{\"error\":\"SSID is required\"}");
     }
 
-    result = wifi_provisioning_submit_credentials(owner, ssid, password);
+    result = wifi_provisioning_submit_credentials(owner, ssid, password, pairing_code);
     if (result == ESP_OK) {
         snprintf(
             response,
             sizeof(response),
-            "{\"ok\":true,\"message\":\"Testing Wi-Fi credentials in station mode. The setup network may disconnect temporarily.\"}");
+            "{\"ok\":true,\"message\":\"Testing Wi-Fi and TLS receiver pairing. The setup network may disconnect temporarily.\"}");
         return provisioning_http_send_json(request, 200, response);
     }
 
@@ -467,16 +482,26 @@ static esp_err_t provisioning_http_configure_handler(httpd_req_t *request)
     return provisioning_http_send_json(request, 400, response);
 }
 
-static esp_err_t provisioning_http_reset_handler(httpd_req_t *request)
+static esp_err_t provisioning_http_wifi_reset_handler(httpd_req_t *request)
 {
     wifi_provisioning_t *owner = (wifi_provisioning_t *) request->user_ctx;
-    esp_err_t result = wifi_provisioning_request_factory_reset(owner);
+    esp_err_t result = wifi_provisioning_request_wifi_reset(owner);
 
     if (result != ESP_OK) {
         return provisioning_http_send_json(request, 400, "{\"error\":\"Failed to reset Wi-Fi credentials\"}");
     }
 
-    return provisioning_http_send_json(request, 200, "{\"ok\":true,\"message\":\"Wi-Fi credentials cleared. Rebooting.\"}");
+    return provisioning_http_send_json(request, 200, "{\"ok\":true,\"message\":\"Wi-Fi credentials cleared; receiver pairing preserved. Rebooting.\"}");
+}
+
+static esp_err_t provisioning_http_factory_reset_handler(httpd_req_t *request)
+{
+    wifi_provisioning_t *owner = (wifi_provisioning_t *) request->user_ctx;
+    esp_err_t result = wifi_provisioning_request_factory_reset(owner);
+    if (result != ESP_OK) {
+        return provisioning_http_send_json(request, 400, "{\"error\":\"Failed to reset provisioning state\"}");
+    }
+    return provisioning_http_send_json(request, 200, "{\"ok\":true,\"message\":\"Wi-Fi and receiver pairing cleared. Rebooting.\"}");
 }
 
 static esp_err_t provisioning_http_redirect_handler(httpd_req_t *request)
@@ -517,10 +542,16 @@ esp_err_t provisioning_http_start(provisioning_http_server_t *server, struct wif
         .handler = provisioning_http_configure_handler,
         .user_ctx = owner,
     };
-    httpd_uri_t reset_uri = {
-        .uri = "/reset",
+    httpd_uri_t wifi_reset_uri = {
+        .uri = "/reset/wifi",
         .method = HTTP_POST,
-        .handler = provisioning_http_reset_handler,
+        .handler = provisioning_http_wifi_reset_handler,
+        .user_ctx = owner,
+    };
+    httpd_uri_t factory_reset_uri = {
+        .uri = "/reset/factory",
+        .method = HTTP_POST,
+        .handler = provisioning_http_factory_reset_handler,
         .user_ctx = owner,
     };
 
@@ -542,7 +573,8 @@ esp_err_t provisioning_http_start(provisioning_http_server_t *server, struct wif
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &networks_uri), TAG, "Failed to register /networks");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &status_uri), TAG, "Failed to register /status");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &configure_uri), TAG, "Failed to register /configure");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &reset_uri), TAG, "Failed to register /reset");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &wifi_reset_uri), TAG, "Failed to register Wi-Fi reset");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server->handle, &factory_reset_uri), TAG, "Failed to register factory reset");
 
     for (size_t index = 0; index < sizeof(CAPTIVE_PORTAL_URIS) / sizeof(CAPTIVE_PORTAL_URIS[0]); ++index) {
         httpd_uri_t redirect_uri = {

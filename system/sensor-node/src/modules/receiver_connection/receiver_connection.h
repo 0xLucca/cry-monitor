@@ -1,0 +1,45 @@
+#ifndef SENSOR_NODE_RECEIVER_CONNECTION_H
+#define SENSOR_NODE_RECEIVER_CONNECTION_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#include "modules/receiver_credentials/receiver_credentials.h"
+
+esp_err_t receiver_connection_validate(
+    receiver_credentials_t *credentials,
+    char *error,
+    size_t error_size);
+esp_err_t receiver_connection_ping(
+    receiver_credentials_t *credentials,
+    char *error,
+    size_t error_size);
+esp_err_t receiver_connection_send_pcm1(
+    receiver_credentials_t *credentials,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const int16_t *first_segment,
+    size_t first_segment_samples,
+    const int16_t *second_segment,
+    size_t second_segment_samples,
+    char *error,
+    size_t error_size);
+esp_err_t receiver_connection_send_pcm2(
+    receiver_credentials_t *credentials,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t pre_trigger_samples,
+    float trigger_score,
+    float trigger_threshold,
+    uint32_t inference_duration_us,
+    uint32_t sequence,
+    char *error,
+    size_t error_size);
+
+#endif  /* SENSOR_NODE_RECEIVER_CONNECTION_H */

@@ -166,6 +166,17 @@ class EventStore:
             """
         ).fetchone()
 
+    def needs_initial_type_classification(self, received_at: datetime) -> bool:
+        """Return whether a confirmed clip would start a new cry episode.
+
+        Cry type represents the initial Dunstan-style pre-cry pattern. Once an
+        episode is open, later confirmed clips extend its lifetime but must not
+        be classified again or replace its initial type estimate.
+        """
+        with self._lock, self._connection:
+            self._expire_locked(received_at)
+            return self._open_event() is None
+
     def handle_inference(self, record: dict[str, Any]) -> dict[str, Any] | None:
         """Persist one inference and return its event transition, if any."""
         received_at = parse_timestamp(record["received_at_utc"])
@@ -209,22 +220,17 @@ class EventStore:
             elif is_cry and event is not None:
                 event_id = str(event["event_id"])
                 revision = int(event["revision"]) + 1
-                type_fields = self._aggregate_type_fields(
-                    event, record.get("cry_type_classifier")
-                )
                 self._connection.execute(
                     """
                     UPDATE events SET state='active', revision=?,
                         last_confirmation_at=?, clip_count=clip_count+1,
                         maximum_detector_score=MAX(maximum_detector_score, ?),
-                        probable_type=?, type_confidence=?, type_accepted=?,
                         updated_at=? WHERE event_id=?
                     """,
                     (
                         revision,
                         received_at.isoformat(),
                         float(detector["score"]),
-                        *type_fields,
                         received_at.isoformat(),
                         event_id,
                     ),
@@ -312,28 +318,6 @@ class EventStore:
             int(bool(result.get("accepted", False))),
         )
 
-    @classmethod
-    def _aggregate_type_fields(
-        cls, event: sqlite3.Row, result: dict[str, Any] | None
-    ) -> tuple[Any, Any, Any]:
-        new_fields = cls._type_fields(result)
-        old_fields = (
-            event["probable_type"],
-            event["type_confidence"],
-            event["type_accepted"],
-        )
-        if result is None:
-            return old_fields
-        new_confidence = float(new_fields[1] or 0.0)
-        old_confidence = float(old_fields[1] or 0.0)
-        new_accepted = bool(new_fields[2])
-        old_accepted = bool(old_fields[2])
-        if old_accepted and not new_accepted:
-            return old_fields
-        if new_accepted and not old_accepted:
-            return new_fields
-        return new_fields if new_confidence > old_confidence else old_fields
-
     def _event_payload(self, event_id: str) -> dict[str, Any]:
         event = self._connection.execute(
             "SELECT * FROM events WHERE event_id=?", (event_id,)
@@ -354,7 +338,18 @@ class EventStore:
             """,
             (event_id,),
         ).fetchone()
-        type_result = json.loads(clip["type_result_json"]) if clip else None
+        initial_clip = self._connection.execute(
+            """
+            SELECT type_result_json FROM clips WHERE event_id=?
+            ORDER BY received_at ASC, rowid ASC LIMIT 1
+            """,
+            (event_id,),
+        ).fetchone()
+        type_result = (
+            json.loads(initial_clip["type_result_json"])
+            if initial_clip
+            else None
+        )
         inference = json.loads(clip["inference_record_json"]) if clip else {}
         detector = inference.get("raspberry_detector", {})
         model_path = inference.get("model_path")
@@ -709,10 +704,23 @@ class MqttOutboxWorker:
 
 
 def mqtt_credentials_from_environment() -> tuple[str, str]:
-    username = os.environ.get("CRY_MQTT_USERNAME", "")
-    password = os.environ.get("CRY_MQTT_PASSWORD", "")
+    def credential(name: str) -> str:
+        direct_value = os.environ.get(name, "")
+        file_name = os.environ.get(f"{name}_FILE", "")
+        if direct_value and file_name:
+            raise RuntimeError(f"Configure only one of {name} or {name}_FILE")
+        if file_name:
+            try:
+                return Path(file_name).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise RuntimeError(f"Failed to read {name}_FILE: {file_name}") from exc
+        return direct_value
+
+    username = credential("CRY_MQTT_USERNAME")
+    password = credential("CRY_MQTT_PASSWORD")
     if not username or not password:
         raise RuntimeError(
-            "CRY_MQTT_USERNAME and CRY_MQTT_PASSWORD must be configured"
+            "CRY_MQTT_USERNAME and CRY_MQTT_PASSWORD must be configured "
+            "directly or through their _FILE variants"
         )
     return username, password
