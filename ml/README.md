@@ -15,3 +15,7 @@ From `ml/raspberry_detection_model`, install `requirements-colab.txt` and obtain
 ## Cry-type classifier
 
 From `ml/raspberry_classification_model`, install `requirements-efficientat-colab.txt`. Supply labeled audio, build the split manifests with the matching `prepare_cry_type_*.py` script, and run `python train_efficientat_type_classifier.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. Pass the matching JSON file from `configs/` to each trainer. The runtime label map fixes the output class order.
+
+For a portable runtime archive, run `python ml/raspberry_detection_model/build_raspberry_runtime.py --output-root /tmp/cry-monitor-runtime` from the repository root with `onnx` installed. Extract the archive and run `python run_cry_detector.py --self-test` in its package directory.
+
+The receiver image runs `build_shared_onnx_pipeline.py` on the two deployment models to generate one shared feature encoder and two output heads. To exercise the same graphs on a workstation, install the receiver requirements and `onnx`, then run `python -m unittest discover -s ml/raspberry_detection_model/tests` from the repository root.

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,12 @@ MEL_MAX_HZ = 15_000.0
 FALLBACK_MODEL_SHA256 = (
     "d6e6db5daaf3ca87ca77435a5a1cc59b5a84c6ec9c5f4eef7a59696322795495"
 )
+FALLBACK_SHARED_PREFIX_SHA256 = (
+    "0e3cdf98e9fea9c30cd9953f5b2d868fdd4a9cc54b91d3b214a4dedd627e41c8"
+)
+FALLBACK_BINARY_TAIL_SHA256 = (
+    "d42c96c7779523d4c63a8b32cc33c0159d713f4c373188f315a1ca78d3e719cc"
+)
 FALLBACK_SILENCE_SCORE = 0.0
 FALLBACK_THRESHOLDS = {
     "conservative": 0.5,
@@ -52,6 +59,12 @@ RUNTIME_CONFIG = (
     else {}
 )
 EXPECTED_MODEL_SHA256 = RUNTIME_CONFIG.get("model_sha256", FALLBACK_MODEL_SHA256)
+EXPECTED_SHARED_PREFIX_SHA256 = RUNTIME_CONFIG.get(
+    "shared_prefix_sha256", FALLBACK_SHARED_PREFIX_SHA256
+)
+EXPECTED_BINARY_TAIL_SHA256 = RUNTIME_CONFIG.get(
+    "binary_tail_sha256", FALLBACK_BINARY_TAIL_SHA256
+)
 EXPECTED_SILENCE_SCORE = float(
     RUNTIME_CONFIG.get("runtime_parity", {}).get(
         "self_test_silence_score", FALLBACK_SILENCE_SCORE
@@ -59,9 +72,7 @@ EXPECTED_SILENCE_SCORE = float(
 )
 THRESHOLDS = {
     name: float(value)
-    for name, value in RUNTIME_CONFIG.get(
-        "thresholds", FALLBACK_THRESHOLDS
-    ).items()
+    for name, value in RUNTIME_CONFIG.get("thresholds", FALLBACK_THRESHOLDS).items()
 }
 PACKAGED_MODEL = (
     Path(__file__).resolve().with_name("efficientat_mn10_cry_instance.onnx")
@@ -73,6 +84,27 @@ REPOSITORY_MODEL = (
     / "efficientat_mn10_cry_instance.onnx"
 )
 DEFAULT_MODEL = PACKAGED_MODEL if PACKAGED_MODEL.is_file() else REPOSITORY_MODEL
+PACKAGED_SHARED_PREFIX = (
+    Path(__file__).resolve().with_name("efficientat_mn10_shared_prefix.onnx")
+)
+PACKAGED_BINARY_TAIL = (
+    Path(__file__).resolve().with_name("efficientat_mn10_cry_binary_tail.onnx")
+)
+REPOSITORY_SHARED_ROOT = (
+    Path(__file__).resolve().parents[1]
+    / "artifacts"
+    / "efficientat_mn10_shared_prefix_v1"
+)
+REPOSITORY_SHARED_PREFIX = REPOSITORY_SHARED_ROOT / PACKAGED_SHARED_PREFIX.name
+REPOSITORY_BINARY_TAIL = REPOSITORY_SHARED_ROOT / PACKAGED_BINARY_TAIL.name
+DEFAULT_SHARED_PREFIX = (
+    PACKAGED_SHARED_PREFIX
+    if PACKAGED_SHARED_PREFIX.is_file()
+    else REPOSITORY_SHARED_PREFIX
+)
+DEFAULT_BINARY_TAIL = (
+    PACKAGED_BINARY_TAIL if PACKAGED_BINARY_TAIL.is_file() else REPOSITORY_BINARY_TAIL
+)
 
 
 def sha256(path: Path) -> str:
@@ -212,6 +244,138 @@ def linear_softmax(probabilities: np.ndarray) -> float:
     return float(np.square(values).sum() / denominator)
 
 
+@dataclass(frozen=True)
+class PreparedEfficientATInput:
+    """Frontend output that can be reused by compatible EfficientAT models."""
+
+    features: np.ndarray
+    starts: tuple[float, ...]
+    audio_duration_s: float
+    audio_rms: float
+    frontend_ms: float
+    preprocessing_ms: float
+
+
+@dataclass(frozen=True)
+class EncodedEfficientATInput:
+    """Shared EfficientAT prefix output plus the original audio metadata."""
+
+    embeddings: np.ndarray
+    starts: tuple[float, ...]
+    audio_duration_s: float
+    audio_rms: float
+    frontend_ms: float
+    preprocessing_ms: float
+    shared_prefix_ms: float
+
+
+def prepare_efficientat_input(waveform: np.ndarray) -> PreparedEfficientATInput:
+    """Window and transform one waveform once for all Raspberry models."""
+    preprocessing_started = time.perf_counter()
+    waveform = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    instances, starts = temporal_instances(waveform)
+    frontend_started = time.perf_counter()
+    features = np.stack([efficientat_spectrogram(instance) for instance in instances])
+    frontend_ms = (time.perf_counter() - frontend_started) * 1000.0
+    return PreparedEfficientATInput(
+        features=features,
+        starts=tuple(starts),
+        audio_duration_s=len(waveform) / SOURCE_SAMPLE_RATE,
+        audio_rms=float(np.sqrt(np.mean(np.square(waveform), dtype=np.float64))),
+        frontend_ms=frontend_ms,
+        preprocessing_ms=(time.perf_counter() - preprocessing_started) * 1000.0,
+    )
+
+
+def validate_prepared_input(prepared: PreparedEfficientATInput) -> None:
+    if prepared.features.ndim != 4 or prepared.features.shape[1:] != (
+        1,
+        N_MELS,
+        200,
+    ):
+        raise ValueError(
+            "Expected EfficientAT features with shape [instances, 1, 128, 200], "
+            f"got {prepared.features.shape}"
+        )
+    if len(prepared.starts) != len(prepared.features):
+        raise ValueError("Every EfficientAT feature must have a start time")
+
+
+def validate_encoded_input(encoded: EncodedEfficientATInput) -> None:
+    if encoded.embeddings.ndim != 4 or encoded.embeddings.shape[1:] != (
+        112,
+        8,
+        13,
+    ):
+        raise ValueError(
+            "Expected shared embeddings with shape [instances, 112, 8, 13], "
+            f"got {encoded.embeddings.shape}"
+        )
+    if len(encoded.starts) != len(encoded.embeddings):
+        raise ValueError("Every shared embedding must have a start time")
+
+
+def session_options(threads: int) -> ort.SessionOptions:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return options
+
+
+class SharedEfficientATEncoder:
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        threads: int,
+        verify_model: bool,
+    ) -> None:
+        if not model_path.is_file():
+            raise FileNotFoundError(model_path)
+        model_digest = sha256(model_path)
+        if verify_model and model_digest != EXPECTED_SHARED_PREFIX_SHA256:
+            raise RuntimeError(
+                "Shared-prefix model SHA-256 mismatch. Use --allow-unverified-model "
+                "only when intentionally testing another export.\n"
+                f"Expected: {EXPECTED_SHARED_PREFIX_SHA256}\nReceived: {model_digest}"
+            )
+        self.session = ort.InferenceSession(
+            str(model_path),
+            sess_options=session_options(threads),
+            providers=["CPUExecutionProvider"],
+        )
+        model_input = self.session.get_inputs()[0]
+        model_output = self.session.get_outputs()[0]
+        if model_input.name != "mel_spectrogram":
+            raise RuntimeError(f"Unexpected shared-prefix input: {model_input.name}")
+        if model_output.name != "shared_embedding":
+            raise RuntimeError(f"Unexpected shared-prefix output: {model_output.name}")
+        self.input_name = model_input.name
+        self.output_name = model_output.name
+        self.model_path = model_path
+        self.model_sha256 = model_digest
+
+    def encode(self, prepared: PreparedEfficientATInput) -> EncodedEfficientATInput:
+        validate_prepared_input(prepared)
+        started = time.perf_counter()
+        embeddings = self.session.run(
+            [self.output_name], {self.input_name: prepared.features}
+        )[0]
+        shared_prefix_ms = (time.perf_counter() - started) * 1000.0
+        encoded = EncodedEfficientATInput(
+            embeddings=np.asarray(embeddings, dtype=np.float32),
+            starts=prepared.starts,
+            audio_duration_s=prepared.audio_duration_s,
+            audio_rms=prepared.audio_rms,
+            frontend_ms=prepared.frontend_ms,
+            preprocessing_ms=prepared.preprocessing_ms,
+            shared_prefix_ms=shared_prefix_ms,
+        )
+        validate_encoded_input(encoded)
+        return encoded
+
+
 class CryDetector:
     def __init__(
         self,
@@ -224,24 +388,21 @@ class CryDetector:
         if not model_path.is_file():
             raise FileNotFoundError(model_path)
         model_digest = sha256(model_path)
-        if verify_model and model_digest != EXPECTED_MODEL_SHA256:
+        expected_digests = {EXPECTED_MODEL_SHA256, EXPECTED_BINARY_TAIL_SHA256}
+        if verify_model and model_digest not in expected_digests:
             raise RuntimeError(
                 "Model SHA-256 mismatch. Use --allow-unverified-model only "
                 "when intentionally testing another export.\n"
-                f"Expected: {EXPECTED_MODEL_SHA256}\nReceived: {model_digest}"
+                f"Expected one of: {sorted(expected_digests)}\nReceived: {model_digest}"
             )
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = threads
-        options.inter_op_num_threads = 1
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
             str(model_path),
-            sess_options=options,
+            sess_options=session_options(threads),
             providers=["CPUExecutionProvider"],
         )
         model_input = self.session.get_inputs()[0]
         model_output = self.session.get_outputs()[0]
-        if model_input.name != "mel_spectrogram":
+        if model_input.name not in {"mel_spectrogram", "shared_embedding"}:
             raise RuntimeError(f"Unexpected model input: {model_input.name}")
         if model_output.name != "cry_probability":
             raise RuntimeError(f"Unexpected model output: {model_output.name}")
@@ -251,19 +412,71 @@ class CryDetector:
         self.model_path = model_path
         self.model_sha256 = model_digest
 
+    def prepare(self, waveform: np.ndarray) -> PreparedEfficientATInput:
+        return prepare_efficientat_input(waveform)
+
     def score(self, waveform: np.ndarray) -> dict[str, Any]:
-        started = time.perf_counter()
-        instances, starts = temporal_instances(waveform)
-        frontend_started = time.perf_counter()
-        features = np.stack(
-            [efficientat_spectrogram(instance) for instance in instances]
+        return self.score_prepared(self.prepare(waveform))
+
+    def score_prepared(
+        self,
+        prepared: PreparedEfficientATInput,
+    ) -> dict[str, Any]:
+        if self.input_name != "mel_spectrogram":
+            raise RuntimeError("This detector tail requires score_encoded()")
+        validate_prepared_input(prepared)
+        return self._score_values(
+            prepared.features,
+            starts=prepared.starts,
+            audio_duration_s=prepared.audio_duration_s,
+            audio_rms=prepared.audio_rms,
+            frontend_ms=prepared.frontend_ms,
+            preprocessing_ms=prepared.preprocessing_ms,
+            shared_prefix_ms=0.0,
+            inference_mode="full_model",
         )
-        frontend_ms = (time.perf_counter() - frontend_started) * 1000.0
+
+    def score_encoded(
+        self,
+        encoded: EncodedEfficientATInput,
+    ) -> dict[str, Any]:
+        if self.input_name != "shared_embedding":
+            raise RuntimeError("This full detector requires score_prepared()")
+        validate_encoded_input(encoded)
+        return self._score_values(
+            encoded.embeddings,
+            starts=encoded.starts,
+            audio_duration_s=encoded.audio_duration_s,
+            audio_rms=encoded.audio_rms,
+            frontend_ms=encoded.frontend_ms,
+            preprocessing_ms=encoded.preprocessing_ms,
+            shared_prefix_ms=encoded.shared_prefix_ms,
+            inference_mode="shared_prefix_tail",
+        )
+
+    def _score_values(
+        self,
+        values: np.ndarray,
+        *,
+        starts: tuple[float, ...],
+        audio_duration_s: float,
+        audio_rms: float,
+        frontend_ms: float,
+        preprocessing_ms: float,
+        shared_prefix_ms: float,
+        inference_mode: str,
+    ) -> dict[str, Any]:
+        processing_started = time.perf_counter()
         inference_started = time.perf_counter()
         instance_scores = self.session.run(
-            [self.output_name], {self.input_name: features}
+            [self.output_name], {self.input_name: values}
         )[0].reshape(-1)
-        inference_ms = (time.perf_counter() - inference_started) * 1000.0
+        tail_inference_ms = (time.perf_counter() - inference_started) * 1000.0
+        if len(instance_scores) != len(values):
+            raise RuntimeError(
+                f"Unexpected detector output count {len(instance_scores)}; "
+                f"expected {len(values)}"
+            )
         bag_score = linear_softmax(instance_scores)
         return {
             "cry_detected": bag_score >= self.threshold,
@@ -275,13 +488,18 @@ class CryDetector:
                     "end_s": start + INSTANCE_SECONDS,
                     "score": float(score),
                 }
-                for start, score in zip(starts, instance_scores)
+                for start, score in zip(starts, instance_scores, strict=True)
             ],
-            "audio_duration_s": len(waveform) / SOURCE_SAMPLE_RATE,
-            "audio_rms": float(np.sqrt(np.mean(np.square(waveform), dtype=np.float64))),
+            "audio_duration_s": audio_duration_s,
+            "audio_rms": audio_rms,
             "frontend_ms": frontend_ms,
-            "inference_ms": inference_ms,
-            "total_ms": (time.perf_counter() - started) * 1000.0,
+            "shared_prefix_ms": shared_prefix_ms,
+            "tail_inference_ms": tail_inference_ms,
+            "inference_ms": shared_prefix_ms + tail_inference_ms,
+            "inference_mode": inference_mode,
+            "total_ms": preprocessing_ms
+            + shared_prefix_ms
+            + (time.perf_counter() - processing_started) * 1000.0,
         }
 
 

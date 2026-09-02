@@ -16,13 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from run_cry_detector import (
-    DEFAULT_MODEL,
-    SOURCE_SAMPLE_RATE,
-    THRESHOLDS,
-    CryDetector,
-)
 from cry_event_service import (
     EventStore,
     MqttOutboxWorker,
@@ -33,6 +26,13 @@ from receiver_protocol import (
     CONNECTIVITY_RESPONSE,
     receive_clip,
     receive_exact,
+)
+from run_cry_detector import (
+    DEFAULT_BINARY_TAIL,
+    DEFAULT_SHARED_PREFIX,
+    THRESHOLDS,
+    CryDetector,
+    SharedEfficientATEncoder,
 )
 
 CLASSIFIER_RUNTIME = (
@@ -45,14 +45,15 @@ if CLASSIFIER_RUNTIME.is_dir() and str(CLASSIFIER_RUNTIME) not in sys.path:
 
 from run_cry_type_classifier import (  # noqa: E402
     DEFAULT_LABEL_MAP as DEFAULT_TYPE_LABEL_MAP,
-    DEFAULT_MODEL as DEFAULT_TYPE_MODEL,
+)
+from run_cry_type_classifier import (
+    DEFAULT_TYPE_TAIL,
     CryTypeClassifier,
 )
 
+
 def pcm16_to_float32(payload: bytes) -> np.ndarray:
-    return np.frombuffer(payload, dtype="<i2").astype(np.float32) / np.float32(
-        32768.0
-    )
+    return np.frombuffer(payload, dtype="<i2").astype(np.float32) / np.float32(32768.0)
 
 
 def save_wav(path: Path, metadata: dict[str, Any], payload: bytes) -> None:
@@ -86,6 +87,7 @@ def classify_clip(
     event_log_path: Path,
     save_audio: bool,
     event_store: EventStore | None = None,
+    shared_encoder: SharedEfficientATEncoder | None = None,
 ) -> dict[str, Any]:
     received_at = datetime.now(timezone.utc)
     stem = output_stem(esp32_metadata, received_at)
@@ -96,19 +98,28 @@ def classify_clip(
         save_wav(wav_path, esp32_metadata, payload)
 
     waveform = pcm16_to_float32(payload)
-    result = detector.score(waveform)
+    prepared = detector.prepare(waveform)
+    encoded = shared_encoder.encode(prepared) if shared_encoder is not None else None
+    result = (
+        detector.score_encoded(encoded)
+        if encoded is not None
+        else detector.score_prepared(prepared)
+    )
     type_result = None
     if not result["cry_detected"]:
         type_status = "skipped_binary_not_cry"
     elif type_classifier is None:
         type_status = "skipped_classifier_disabled"
-    elif (
-        event_store is not None
-        and not event_store.needs_initial_type_classification(received_at)
+    elif event_store is not None and not event_store.needs_initial_type_classification(
+        received_at
     ):
         type_status = "skipped_active_episode"
     else:
-        type_result = type_classifier.classify(waveform)
+        type_result = (
+            type_classifier.classify_encoded(encoded)
+            if encoded is not None
+            else type_classifier.classify_prepared(prepared)
+        )
         type_status = "classified_initial_episode_clip"
     record = {
         "received_at_utc": received_at.isoformat(),
@@ -116,6 +127,12 @@ def classify_clip(
         "wav_path": str(wav_path) if save_audio else None,
         "model_path": str(detector.model_path),
         "model_sha256": detector.model_sha256,
+        "shared_prefix_path": (
+            str(shared_encoder.model_path) if shared_encoder is not None else None
+        ),
+        "shared_prefix_sha256": (
+            shared_encoder.model_sha256 if shared_encoder is not None else None
+        ),
         "esp32": esp32_metadata,
         "raspberry_detector": result,
         "cry_type_classifier": type_result,
@@ -135,9 +152,7 @@ def display_event(record: dict[str, Any]) -> None:
     decision = "CRY" if result["cry_detected"] else "NON_CRY"
     sequence = esp32.get("sequence", "legacy")
     esp32_score = esp32.get("esp32_trigger_score")
-    esp32_score_text = (
-        f"{esp32_score:.6f}" if isinstance(esp32_score, float) else "n/a"
-    )
+    esp32_score_text = f"{esp32_score:.6f}" if isinstance(esp32_score, float) else "n/a"
     print(
         f"[{record['received_at_utc']}] "
         f"decision={decision} "
@@ -182,8 +197,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=3333)
-    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--type-model", type=Path, default=DEFAULT_TYPE_MODEL)
+    parser.add_argument("--shared-prefix", type=Path, default=DEFAULT_SHARED_PREFIX)
+    parser.add_argument("--model", type=Path, default=DEFAULT_BINARY_TAIL)
+    parser.add_argument("--type-model", type=Path, default=DEFAULT_TYPE_TAIL)
     parser.add_argument(
         "--type-label-map",
         type=Path,
@@ -262,6 +278,11 @@ def main() -> int:
     )
     event_log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    shared_encoder = SharedEfficientATEncoder(
+        args.shared_prefix.resolve(),
+        threads=args.threads,
+        verify_model=not args.allow_unverified_model,
+    )
     detector = CryDetector(
         args.model.resolve(),
         threshold=threshold,
@@ -277,7 +298,12 @@ def main() -> int:
             verify_model=not args.allow_unverified_model,
         )
     print(
-        f"EfficientAT ready model={detector.model_path} "
+        f"EfficientAT shared prefix ready model={shared_encoder.model_path} "
+        f"sha256={shared_encoder.model_sha256}",
+        flush=True,
+    )
+    print(
+        f"EfficientAT binary tail ready model={detector.model_path} "
         f"sha256={detector.model_sha256} "
         f"sensitivity={args.sensitivity} threshold={threshold:.9f}",
         flush=True,
@@ -350,6 +376,7 @@ def main() -> int:
                         record = classify_clip(
                             detector=detector,
                             type_classifier=type_classifier,
+                            shared_encoder=shared_encoder,
                             client_address=client_address,
                             esp32_metadata=esp32_metadata,
                             payload=payload,

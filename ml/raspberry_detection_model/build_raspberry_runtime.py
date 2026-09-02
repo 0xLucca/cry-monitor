@@ -86,6 +86,13 @@ def main() -> None:
     archive_path = args.output_root / f"{name}.zip"
     with tempfile.TemporaryDirectory(dir=args.output_root) as temporary:
         staging = Path(temporary)
+        from build_shared_onnx_pipeline import build_pipeline
+
+        graphs = build_pipeline(model, type_model, staging)["artifacts"]
+        for key, graph in graphs.items():
+            filename = graph["filename"]
+            files[filename] = staging / filename
+            config[f"{key}_sha256"] = digest(files[filename])
         with zipfile.ZipFile(staging / "runtime.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for filename, path in files.items():
                 archive.write(path, f"{name}/{filename}")

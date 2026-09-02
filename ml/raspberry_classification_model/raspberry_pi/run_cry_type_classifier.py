@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import time
 from pathlib import Path
@@ -20,20 +19,26 @@ from typing import Any
 
 import numpy as np
 import onnxruntime as ort
-
 from run_cry_detector import (
-    INSTANCE_HOP_SECONDS,
     INSTANCE_SECONDS,
+    N_MELS,
+    EncodedEfficientATInput,
+    PreparedEfficientATInput,
     efficientat_spectrogram,
     load_wav,
+    prepare_efficientat_input,
     temporal_instances,
+    validate_encoded_input,
 )
 
 LABELS = ["belly_pain", "burping", "discomfort", "hungry", "tired"]
 POOLING_TEMPERATURE = 0.7
 MAX_INSTANCES = 10
 FALLBACK_MODEL_SHA256 = (
-    "079a85992256057ad714e75bee9ebae88483ae2787c20e5e94698a1ba64d53b6"
+    "17d71f00e8776b8d845012e7c2b61d2a6c5c09e3f9c185e82ef4f9abbc38d2ba"
+)
+FALLBACK_TYPE_TAIL_SHA256 = (
+    "193e392cd13456b878023fab555753eae43ba6f3905f73515b707a335e5bf713"
 )
 RUNTIME_CONFIG_PATH = Path(__file__).resolve().with_name("runtime_config.json")
 RUNTIME_CONFIG = (
@@ -45,8 +50,12 @@ EXPECTED_MODEL_SHA256 = RUNTIME_CONFIG.get(
     "type_model_sha256",
     FALLBACK_MODEL_SHA256,
 )
-PACKAGED_MODEL = Path(__file__).resolve().with_name(
-    "efficientat_mn10_cry_type_instance.onnx"
+EXPECTED_TYPE_TAIL_SHA256 = RUNTIME_CONFIG.get(
+    "type_tail_sha256",
+    FALLBACK_TYPE_TAIL_SHA256,
+)
+PACKAGED_MODEL = (
+    Path(__file__).resolve().with_name("efficientat_mn10_cry_type_instance.onnx")
 )
 PACKAGED_LABEL_MAP = Path(__file__).resolve().with_name("cry_type_label_map.json")
 REPOSITORY_ARTIFACT_ROOT = (
@@ -55,13 +64,25 @@ REPOSITORY_ARTIFACT_ROOT = (
     / "efficientat_mn10_type_dbl_tier12_v3"
 )
 REPOSITORY_MODEL = (
-    REPOSITORY_ARTIFACT_ROOT
-    / "efficientat_mn10_cry_type_dbl_tier12_v3_instance.onnx"
+    REPOSITORY_ARTIFACT_ROOT / "efficientat_mn10_cry_type_dbl_tier12_v3_instance.onnx"
 )
 REPOSITORY_LABEL_MAP = REPOSITORY_ARTIFACT_ROOT / "label_map.json"
 DEFAULT_MODEL = PACKAGED_MODEL if PACKAGED_MODEL.is_file() else REPOSITORY_MODEL
 DEFAULT_LABEL_MAP = (
     PACKAGED_LABEL_MAP if PACKAGED_LABEL_MAP.is_file() else REPOSITORY_LABEL_MAP
+)
+PACKAGED_TYPE_TAIL = (
+    Path(__file__).resolve().with_name("efficientat_mn10_cry_type_tail.onnx")
+)
+REPOSITORY_TYPE_TAIL = (
+    Path(__file__).resolve().parents[2]
+    / "raspberry_detection_model"
+    / "artifacts"
+    / "efficientat_mn10_shared_prefix_v1"
+    / PACKAGED_TYPE_TAIL.name
+)
+DEFAULT_TYPE_TAIL = (
+    PACKAGED_TYPE_TAIL if PACKAGED_TYPE_TAIL.is_file() else REPOSITORY_TYPE_TAIL
 )
 
 
@@ -127,11 +148,12 @@ class CryTypeClassifier:
             raise RuntimeError("Abstention threshold must be between zero and one")
 
         model_digest = sha256(model_path)
-        if verify_model and model_digest != EXPECTED_MODEL_SHA256:
+        expected_digests = {EXPECTED_MODEL_SHA256, EXPECTED_TYPE_TAIL_SHA256}
+        if verify_model and model_digest not in expected_digests:
             raise RuntimeError(
                 "Cry-type model SHA-256 mismatch. Use --allow-unverified-model "
                 "only when intentionally testing another export.\n"
-                f"Expected: {EXPECTED_MODEL_SHA256}\nReceived: {model_digest}"
+                f"Expected one of: {sorted(expected_digests)}\nReceived: {model_digest}"
             )
 
         options = ort.SessionOptions()
@@ -150,7 +172,7 @@ class CryTypeClassifier:
         )
         model_input = self.session.get_inputs()[0]
         model_output = self.session.get_outputs()[0]
-        if model_input.name != "mel_spectrogram":
+        if model_input.name not in {"mel_spectrogram", "shared_embedding"}:
             raise RuntimeError(f"Unexpected model input: {model_input.name}")
         if model_output.name != "type_logits":
             raise RuntimeError(f"Unexpected model output: {model_output.name}")
@@ -161,14 +183,61 @@ class CryTypeClassifier:
         self.label_map_path = label_map_path
 
     def classify(self, waveform: np.ndarray) -> dict[str, Any]:
-        started = time.perf_counter()
-        instances, starts = limited_temporal_instances(waveform)
-        return self.classify_instances(
-            instances,
-            starts,
-            audio_duration_s=len(waveform) / 16_000,
-            started=started,
+        return self.classify_prepared(
+            prepare_efficientat_input(waveform),
+            frontend_reused=False,
         )
+
+    def classify_prepared(
+        self,
+        prepared: PreparedEfficientATInput,
+        *,
+        frontend_reused: bool = True,
+    ) -> dict[str, Any]:
+        """Classify frontend features already prepared for the binary detector."""
+        if self.input_name != "mel_spectrogram":
+            raise RuntimeError("This type-classifier tail requires classify_encoded()")
+        features, starts = self._limit_values(prepared.features, prepared.starts)
+        return self.classify_features(
+            features,
+            starts,
+            audio_duration_s=prepared.audio_duration_s,
+            frontend_ms=0.0 if frontend_reused else prepared.frontend_ms,
+            preprocessing_ms=(0.0 if frontend_reused else prepared.preprocessing_ms),
+            frontend_reused=frontend_reused,
+        )
+
+    def classify_encoded(
+        self,
+        encoded: EncodedEfficientATInput,
+    ) -> dict[str, Any]:
+        """Classify a cached shared-prefix activation without rerunning the encoder."""
+        if self.input_name != "shared_embedding":
+            raise RuntimeError("This full type classifier requires classify_prepared()")
+        validate_encoded_input(encoded)
+        embeddings, starts = self._limit_values(encoded.embeddings, encoded.starts)
+        return self._classify_values(
+            embeddings,
+            starts,
+            audio_duration_s=encoded.audio_duration_s,
+            frontend_ms=0.0,
+            preprocessing_ms=0.0,
+            frontend_reused=True,
+            shared_prefix_ms=encoded.shared_prefix_ms,
+            shared_prefix_reused=True,
+            inference_mode="shared_prefix_tail",
+        )
+
+    @staticmethod
+    def _limit_values(
+        values: np.ndarray,
+        starts: list[float] | tuple[float, ...],
+    ) -> tuple[np.ndarray, list[float]]:
+        selected_starts = list(starts)
+        if len(values) <= MAX_INSTANCES:
+            return values, selected_starts
+        indices = np.linspace(0, len(values) - 1, MAX_INSTANCES).round().astype(int)
+        return values[indices], [selected_starts[int(index)] for index in indices]
 
     def classify_instances(
         self,
@@ -183,7 +252,9 @@ class CryTypeClassifier:
             started = time.perf_counter()
         instances = np.asarray(instances, dtype=np.float32)
         if instances.ndim != 2 or not len(instances):
-            raise ValueError(f"Expected non-empty [instances, samples], got {instances.shape}")
+            raise ValueError(
+                f"Expected non-empty [instances, samples], got {instances.shape}"
+            )
         if len(starts) != len(instances):
             raise ValueError("Every instance must have a start time")
 
@@ -193,11 +264,72 @@ class CryTypeClassifier:
         )
         frontend_ms = (time.perf_counter() - frontend_started) * 1000.0
 
+        return self.classify_features(
+            features,
+            starts,
+            audio_duration_s=audio_duration_s,
+            frontend_ms=frontend_ms,
+            frontend_reused=False,
+            started=started,
+        )
+
+    def classify_features(
+        self,
+        features: np.ndarray,
+        starts: list[float] | tuple[float, ...],
+        *,
+        audio_duration_s: float,
+        frontend_ms: float = 0.0,
+        preprocessing_ms: float | None = None,
+        frontend_reused: bool = True,
+        started: float | None = None,
+    ) -> dict[str, Any]:
+        """Classify a compatible batch of precomputed EfficientAT features."""
+        if self.input_name != "mel_spectrogram":
+            raise RuntimeError("This type-classifier tail requires classify_encoded()")
+        features = np.asarray(features, dtype=np.float32)
+        if features.ndim != 4 or features.shape[1:] != (1, N_MELS, 200):
+            raise ValueError(
+                "Expected EfficientAT features with shape [instances, 1, 128, 200], "
+                f"got {features.shape}"
+            )
+        if not len(features):
+            raise ValueError("Expected at least one EfficientAT feature")
+        if len(starts) != len(features):
+            raise ValueError("Every EfficientAT feature must have a start time")
+        return self._classify_values(
+            features,
+            starts,
+            audio_duration_s=audio_duration_s,
+            frontend_ms=frontend_ms,
+            preprocessing_ms=preprocessing_ms,
+            frontend_reused=frontend_reused,
+            shared_prefix_ms=0.0,
+            shared_prefix_reused=False,
+            inference_mode="full_model",
+            started=started,
+        )
+
+    def _classify_values(
+        self,
+        values: np.ndarray,
+        starts: list[float] | tuple[float, ...],
+        *,
+        audio_duration_s: float,
+        frontend_ms: float,
+        preprocessing_ms: float | None,
+        frontend_reused: bool,
+        shared_prefix_ms: float,
+        shared_prefix_reused: bool,
+        inference_mode: str,
+        started: float | None = None,
+    ) -> dict[str, Any]:
+        processing_started = time.perf_counter()
         inference_started = time.perf_counter()
         instance_logits = self.session.run(
-            [self.output_name], {self.input_name: features}
+            [self.output_name], {self.input_name: values}
         )[0]
-        inference_ms = (time.perf_counter() - inference_started) * 1000.0
+        tail_inference_ms = (time.perf_counter() - inference_started) * 1000.0
 
         # EfficientAT's exported head retains a leading singleton axis when the
         # dynamic ONNX batch contains more than one instance. Colab's one-item
@@ -205,7 +337,7 @@ class CryTypeClassifier:
         # reject any other unexpected layout.
         if instance_logits.ndim == 3 and instance_logits.shape[0] == 1:
             instance_logits = instance_logits[0]
-        expected_shape = (len(instances), len(LABELS))
+        expected_shape = (len(values), len(LABELS))
         if instance_logits.shape != expected_shape:
             raise RuntimeError(
                 f"Unexpected type-logit shape {instance_logits.shape}; "
@@ -227,7 +359,7 @@ class CryTypeClassifier:
             "temperature": self.temperature,
             "probabilities": {
                 label: float(probability)
-                for label, probability in zip(LABELS, probabilities)
+                for label, probability in zip(LABELS, probabilities, strict=True)
             },
             "instance_predictions": [
                 {
@@ -236,15 +368,25 @@ class CryTypeClassifier:
                     "candidate_label": LABELS[int(logits.argmax())],
                     "logits": {
                         label: float(value)
-                        for label, value in zip(LABELS, logits)
+                        for label, value in zip(LABELS, logits, strict=True)
                     },
                 }
-                for start, logits in zip(starts, instance_logits)
+                for start, logits in zip(starts, instance_logits, strict=True)
             ],
             "audio_duration_s": audio_duration_s,
             "frontend_ms": frontend_ms,
-            "inference_ms": inference_ms,
-            "total_ms": (time.perf_counter() - started) * 1000.0,
+            "frontend_reused": frontend_reused,
+            "shared_prefix_ms": shared_prefix_ms,
+            "shared_prefix_reused": shared_prefix_reused,
+            "tail_inference_ms": tail_inference_ms,
+            "inference_ms": tail_inference_ms,
+            "inference_mode": inference_mode,
+            "total_ms": (
+                (time.perf_counter() - started) * 1000.0
+                if started is not None
+                else (frontend_ms if preprocessing_ms is None else preprocessing_ms)
+                + (time.perf_counter() - processing_started) * 1000.0
+            ),
         }
 
 

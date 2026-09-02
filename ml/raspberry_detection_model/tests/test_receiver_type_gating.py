@@ -15,14 +15,15 @@ sys.path.insert(0, str(RUNTIME))
 
 def load_receiver_module():
     detector_runtime = types.ModuleType("run_cry_detector")
-    detector_runtime.DEFAULT_MODEL = Path("detector.onnx")
-    detector_runtime.SOURCE_SAMPLE_RATE = 16000
+    detector_runtime.DEFAULT_BINARY_TAIL = Path("binary-tail.onnx")
+    detector_runtime.DEFAULT_SHARED_PREFIX = Path("shared-prefix.onnx")
     detector_runtime.THRESHOLDS = {"balanced": 0.5}
     detector_runtime.CryDetector = object
+    detector_runtime.SharedEfficientATEncoder = object
 
     type_runtime = types.ModuleType("run_cry_type_classifier")
     type_runtime.DEFAULT_LABEL_MAP = Path("labels.json")
-    type_runtime.DEFAULT_MODEL = Path("type.onnx")
+    type_runtime.DEFAULT_TYPE_TAIL = Path("type-tail.onnx")
     type_runtime.CryTypeClassifier = object
 
     with patch.dict(
@@ -46,7 +47,13 @@ class FakeDetector:
     model_path = Path("/models/detector.onnx")
     model_sha256 = "detector-test"
 
-    def score(self, waveform: np.ndarray) -> dict:
+    def __init__(self) -> None:
+        self.prepared = object()
+
+    def prepare(self, waveform: np.ndarray) -> object:
+        return self.prepared
+
+    def score_encoded(self, encoded: object) -> dict:
         return {
             "cry_detected": True,
             "score": 0.9,
@@ -56,12 +63,27 @@ class FakeDetector:
         }
 
 
+class FakeSharedEncoder:
+    model_path = Path("/models/shared-prefix.onnx")
+    model_sha256 = "shared-prefix-test"
+
+    def __init__(self) -> None:
+        self.encoded = object()
+        self.prepared_inputs: list[object] = []
+
+    def encode(self, prepared: object) -> object:
+        self.prepared_inputs.append(prepared)
+        return self.encoded
+
+
 class CountingTypeClassifier:
     def __init__(self) -> None:
         self.calls = 0
+        self.encoded_inputs: list[object] = []
 
-    def classify(self, waveform: np.ndarray) -> dict:
+    def classify_encoded(self, encoded: object) -> dict:
         self.calls += 1
+        self.encoded_inputs.append(encoded)
         return {
             "label": "hungry",
             "candidate_label": "hungry",
@@ -78,6 +100,8 @@ class ReceiverTypeGatingTest(unittest.TestCase):
             temp = Path(temp_name)
             store = EventStore(temp / "events.sqlite3", episode_gap_seconds=15.0)
             classifier = CountingTypeClassifier()
+            detector = FakeDetector()
+            shared_encoder = FakeSharedEncoder()
             metadata = {
                 "protocol": "PCM2",
                 "sample_rate_hz": 16000,
@@ -92,8 +116,9 @@ class ReceiverTypeGatingTest(unittest.TestCase):
 
             try:
                 first = receiver.classify_clip(
-                    detector=FakeDetector(),
+                    detector=detector,
                     type_classifier=classifier,
+                    shared_encoder=shared_encoder,
                     client_address=("192.0.2.1", 1000),
                     esp32_metadata=metadata,
                     payload=payload,
@@ -106,8 +131,9 @@ class ReceiverTypeGatingTest(unittest.TestCase):
 
                 metadata["sequence"] = 2
                 second = receiver.classify_clip(
-                    detector=FakeDetector(),
+                    detector=detector,
                     type_classifier=classifier,
+                    shared_encoder=shared_encoder,
                     client_address=("192.0.2.1", 1001),
                     esp32_metadata=metadata,
                     payload=payload,
@@ -121,6 +147,11 @@ class ReceiverTypeGatingTest(unittest.TestCase):
                 store.close()
 
             self.assertEqual(classifier.calls, 1)
+            self.assertEqual(
+                shared_encoder.prepared_inputs,
+                [detector.prepared, detector.prepared],
+            )
+            self.assertEqual(classifier.encoded_inputs, [shared_encoder.encoded])
             self.assertEqual(
                 first["cry_type_status"], "classified_initial_episode_clip"
             )
