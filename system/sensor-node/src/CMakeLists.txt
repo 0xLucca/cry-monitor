@@ -75,6 +75,9 @@ else()
                 ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/model_runner.cpp
                 ${CMAKE_SOURCE_DIR}/prototypes/audio-ml-v3-live-trigger-wifi/reference_depthwise_conv.cpp
             )
+        elseif(SENSOR_NODE_APP STREQUAL "ina219-power-monitor")
+            # Keep the WROOM32 current monitor independent from the sensor-node
+            # audio, networking, and ML components.
         elseif(SENSOR_NODE_APP STREQUAL "audio-dsp-cascade-trigger-wifi")
             # Keep this prototype self-contained to avoid mixed C/C++ warning flags.
         elseif(SENSOR_NODE_APP STREQUAL "secure-connectivity-test")
@@ -101,11 +104,15 @@ endif()
 
 message(STATUS "Building sensor-node app variant: ${SENSOR_NODE_APP}")
 
-set(component_requires
-    driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server mdns esp-tls mbedtls
-)
-if(NOT SENSOR_NODE_APP STREQUAL "secure-connectivity-test")
-    list(APPEND component_requires esp-dsp esp-tflite-micro)
+if(SENSOR_NODE_APP STREQUAL "ina219-power-monitor")
+    set(component_requires driver esp_timer)
+else()
+    set(component_requires
+        driver esp_wifi esp_event esp_netif nvs_flash lwip led_strip esp_http_server mdns esp-tls mbedtls
+    )
+    if(NOT SENSOR_NODE_APP STREQUAL "secure-connectivity-test")
+        list(APPEND component_requires esp-dsp esp-tflite-micro)
+    endif()
 endif()
 
 idf_component_register(

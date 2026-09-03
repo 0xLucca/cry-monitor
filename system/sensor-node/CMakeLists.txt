@@ -6,4 +6,8 @@ if("$ENV{IDF_COMPONENT_MANAGER}" STREQUAL "0")
     list(APPEND EXTRA_COMPONENT_DIRS ${managed_component_dirs})
 endif()
 
+if(IDF_TARGET STREQUAL "esp32")
+    idf_build_set_property(DEPENDENCIES_LOCK "dependencies.esp32.lock")
+endif()
+
 project(sensor-node)

@@ -8,9 +8,11 @@ import datetime as dt
 import hashlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -395,6 +397,181 @@ def emit_log(handle: Any, event: dict[str, Any]) -> None:
     handle.flush()
 
 
+class PowerMonitorClient:
+    """Capture the INA219 monitor stream and synchronize its run over serial."""
+
+    def __init__(self, port: str, baud: int, log_path: Path) -> None:
+        try:
+            import serial
+        except ImportError as error:
+            raise RuntimeError(
+                "pyserial is required with --power-monitor-port; install it with "
+                "'python -m pip install pyserial'"
+            ) from error
+
+        if log_path.exists():
+            raise FileExistsError(f"Power-monitor log already exists: {log_path}")
+        self.serial = serial.Serial(
+            port=port,
+            baudrate=baud,
+            timeout=0.1,
+            write_timeout=1.0,
+        )
+        # Release the common ESP32 auto-reset/boot strapping lines after the
+        # serial port opens. Opening a USB-UART adapter can reset the board.
+        self.serial.dtr = False
+        self.serial.rts = False
+        self.log_handle = log_path.open("x", encoding="utf-8")
+        self.messages: queue.Queue[tuple[str, float]] = queue.Queue()
+        self.stop_event = threading.Event()
+        self.log_lock = threading.Lock()
+        self.host_anchor: float | None = None
+        self.active_run_id: str | None = None
+        self.reader_error: BaseException | None = None
+        self.reader = threading.Thread(
+            target=self._reader_loop,
+            name="ina219-power-monitor-reader",
+            daemon=True,
+        )
+        self.reader.start()
+
+    def _reader_loop(self) -> None:
+        try:
+            while not self.stop_event.is_set():
+                payload = self.serial.readline()
+                if not payload:
+                    continue
+                received_monotonic = time.monotonic()
+                line = payload.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                record = {
+                    "event": "power_monitor_serial",
+                    "wall_time_utc": utc_now(),
+                    "host_monotonic": received_monotonic,
+                    "host_elapsed_seconds": (
+                        received_monotonic - self.host_anchor
+                        if self.host_anchor is not None
+                        else None
+                    ),
+                    "line": line,
+                }
+                with self.log_lock:
+                    emit_log(self.log_handle, record)
+                if line.startswith(("PMON,ACK,", "PMON,ERROR,")):
+                    self.messages.put((line, received_monotonic))
+        except OSError as error:
+            if not self.stop_event.is_set():
+                self.reader_error = error
+
+    def _send(self, command: str) -> float:
+        sent_monotonic = time.monotonic()
+        self.serial.write((command + "\n").encode("ascii"))
+        self.serial.flush()
+        return sent_monotonic
+
+    def _wait_for(
+        self,
+        expected_prefix: str,
+        error_prefix: str,
+        timeout_seconds: float = 5.0,
+    ) -> tuple[str, float]:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            if self.reader_error is not None:
+                raise RuntimeError(
+                    "Power-monitor serial reader failed"
+                ) from self.reader_error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"Timed out waiting for power monitor response: {expected_prefix}"
+                )
+            try:
+                line, received = self.messages.get(timeout=min(remaining, 0.2))
+            except queue.Empty:
+                continue
+            if line.startswith(expected_prefix):
+                return line, received
+            if line.startswith(error_prefix):
+                raise RuntimeError(f"Power monitor rejected command: {line}")
+
+    def handshake(self, timeout_seconds: float = 8.0) -> str:
+        self.serial.reset_input_buffer()
+        deadline = time.monotonic() + timeout_seconds
+        line = ""
+        while time.monotonic() < deadline:
+            self._send("PING")
+            try:
+                line, _ = self._wait_for(
+                    "PMON,ACK,PING,",
+                    "PMON,ERROR,",
+                    timeout_seconds=min(0.75, deadline - time.monotonic()),
+                )
+                break
+            except TimeoutError:
+                # The first command is commonly lost while the board reboots
+                # after the host opens the USB-UART port.
+                continue
+        if not line:
+            raise TimeoutError("Power monitor did not respond to PING")
+        if line != "PMON,ACK,PING,1":
+            raise RuntimeError(f"Unsupported power-monitor protocol: {line}")
+        return line
+
+    def start_run(self, run_id: str, scenario_sha256: str) -> dict[str, Any]:
+        command = f"START {run_id} {scenario_sha256}"
+        sent = self._send(command)
+        expected = f"PMON,ACK,START,{run_id},{scenario_sha256},"
+        line, received = self._wait_for(expected, "PMON,ERROR,START,")
+        anchor = (sent + received) / 2.0
+        self.host_anchor = anchor
+        self.active_run_id = run_id
+        return {
+            "ack": line,
+            "command_sent_monotonic": sent,
+            "ack_received_monotonic": received,
+            "host_anchor_monotonic": anchor,
+            "round_trip_seconds": received - sent,
+            "maximum_alignment_error_seconds": (received - sent) / 2.0,
+        }
+
+    def mark(self, event_index: int, label: str) -> None:
+        self._send(f"MARK {event_index} {label}")
+
+    def stop_run(self) -> dict[str, Any] | None:
+        if self.active_run_id is None:
+            return None
+        run_id = self.active_run_id
+        sent = self._send(f"STOP {run_id}")
+        line, received = self._wait_for(
+            f"PMON,ACK,STOP,{run_id},",
+            "PMON,ERROR,STOP,",
+        )
+        self.active_run_id = None
+        fields = line.split(",")
+        if len(fields) != 9:
+            raise RuntimeError(f"Malformed power-monitor STOP response: {line}")
+        return {
+            "ack": line,
+            "command_sent_monotonic": sent,
+            "ack_received_monotonic": received,
+            "round_trip_seconds": received - sent,
+            "device_elapsed_us": int(fields[4]),
+            "samples": int(fields[5]),
+            "charge_mc": float(fields[6]),
+            "energy_mj": float(fields[7]),
+            "errors": int(fields[8]),
+        }
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.serial.close()
+        self.reader.join(timeout=1.0)
+        with self.log_lock:
+            self.log_handle.close()
+
+
 def play_asset(player: str, asset_path: Path, volume: float) -> int:
     process = subprocess.Popen(
         [player, "-v", f"{volume:.3f}", str(asset_path)],
@@ -425,6 +602,8 @@ def run_scenario(
     variant: str,
     countdown_seconds: float,
     player_value: str,
+    power_monitor_port: str | None,
+    power_monitor_baud: int,
 ) -> int:
     if countdown_seconds < 0.0:
         raise ValueError("Countdown must not be negative")
@@ -436,6 +615,25 @@ def run_scenario(
         raise FileExistsError(
             f"Run log already exists: {log_path}. Use a fresh scenario directory "
             "instead of overwriting a comparison run."
+        )
+
+    power_monitor: PowerMonitorClient | None = None
+    power_log_path = runs_dir / f"{variant}-power.jsonl"
+    if power_monitor_port is not None:
+        power_monitor = PowerMonitorClient(
+            power_monitor_port,
+            power_monitor_baud,
+            power_log_path,
+        )
+        try:
+            handshake = power_monitor.handshake()
+        except BaseException:
+            power_monitor.close()
+            raise
+        print(
+            f"Power monitor ready port={power_monitor_port} "
+            f"baud={power_monitor_baud} response={handshake} log={power_log_path}",
+            flush=True,
         )
 
     manifest_path = scenario_dir / MANIFEST_NAME
@@ -457,7 +655,21 @@ def run_scenario(
     time.sleep(countdown_seconds)
 
     with log_path.open("x", encoding="utf-8") as log_handle:
-        started_monotonic = time.monotonic()
+        try:
+            power_sync = (
+                power_monitor.start_run(variant, manifest_sha256)
+                if power_monitor is not None
+                else None
+            )
+        except BaseException:
+            if power_monitor is not None:
+                power_monitor.close()
+            raise
+        started_monotonic = (
+            float(power_sync["host_anchor_monotonic"])
+            if power_sync is not None
+            else time.monotonic()
+        )
         emit_log(
             log_handle,
             {
@@ -469,6 +681,8 @@ def run_scenario(
                 "planned_duration_seconds": SCENARIO_DURATION_SECONDS,
                 "player": player,
                 "software_volume": volume,
+                "power_monitor_port": power_monitor_port,
+                "power_monitor_sync": power_sync,
             },
         )
         print(
@@ -479,6 +693,7 @@ def run_scenario(
         )
         maximum_start_drift = 0.0
         completed_events = 0
+        power_summary = None
         try:
             for event in manifest["events"]:
                 planned_start = float(event["start_seconds"])
@@ -508,6 +723,8 @@ def run_scenario(
                         "asset_sha256": sample["asset_sha256"],
                     },
                 )
+                if power_monitor is not None:
+                    power_monitor.mark(event["index"], event["label"])
                 play_asset(player, asset_path, volume)
                 actual_end = time.monotonic() - started_monotonic
                 completed_events += 1
@@ -523,7 +740,16 @@ def run_scenario(
                     },
                 )
             wait_until(started_monotonic + SCENARIO_DURATION_SECONDS)
+            elapsed = time.monotonic() - started_monotonic
+            if power_monitor is not None:
+                power_summary = power_monitor.stop_run()
         except BaseException as error:
+            power_stop_error = None
+            if power_monitor is not None:
+                try:
+                    power_monitor.stop_run()
+                except (OSError, RuntimeError, ValueError) as stop_error:
+                    power_stop_error = f"{type(stop_error).__name__}: {stop_error}"
             emit_log(
                 log_handle,
                 {
@@ -532,11 +758,13 @@ def run_scenario(
                     "elapsed_seconds": time.monotonic() - started_monotonic,
                     "completed_events": completed_events,
                     "error": f"{type(error).__name__}: {error}",
+                    "power_monitor_stop_error": power_stop_error,
                 },
             )
+            if power_monitor is not None:
+                power_monitor.close()
             raise
 
-        elapsed = time.monotonic() - started_monotonic
         timing_valid = (
             maximum_start_drift <= MAX_START_DRIFT_SECONDS
             and abs(elapsed - SCENARIO_DURATION_SECONDS) <= MAX_START_DRIFT_SECONDS
@@ -550,8 +778,11 @@ def run_scenario(
                 "completed_events": completed_events,
                 "maximum_start_drift_seconds": maximum_start_drift,
                 "timing_valid": timing_valid,
+                "power_monitor_summary": power_summary,
             },
         )
+    if power_monitor is not None:
+        power_monitor.close()
     print(
         f"TEST_END variant={variant} elapsed={elapsed:.3f}s "
         f"max_start_drift={maximum_start_drift:.3f}s "
@@ -620,6 +851,16 @@ def parse_args() -> argparse.Namespace:
         default="afplay",
         help="Audio playback executable (the scenario is validated with macOS afplay)",
     )
+    parser.add_argument(
+        "--power-monitor-port",
+        help="Optional ESP32-WROOM32 INA219 USB serial port for synchronized capture",
+    )
+    parser.add_argument(
+        "--power-monitor-baud",
+        type=int,
+        default=115200,
+        help="INA219 monitor serial baud rate",
+    )
     return parser.parse_args()
 
 
@@ -662,6 +903,8 @@ def main() -> int:
         variant=args.variant,
         countdown_seconds=args.countdown_seconds,
         player_value=args.player,
+        power_monitor_port=args.power_monitor_port,
+        power_monitor_baud=args.power_monitor_baud,
     )
 
 
