@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Run the locked ten-minute acoustic scenario for ESP32 power comparisons."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+SCENARIO_ID = "esp32-power-comparison-10min-v1"
+SCENARIO_DURATION_SECONDS = 600.0
+DEFAULT_SEED = 20260903
+DEFAULT_VOLUME = 3.0
+EXPECTED_SAMPLE_RATE = 16_000
+EXPECTED_CHANNELS = 1
+EXPECTED_SAMPLE_WIDTH = 2
+MAX_START_DRIFT_SECONDS = 0.250
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DATASET_ROOT = (
+    REPOSITORY_ROOT / "ml" / "datasets" / "esp32_trigger_dataset_normalized"
+)
+MANIFEST_NAME = "scenario.json"
+
+PREFERRED_SOURCE_NAMES = {
+    "cry": (
+        "icsd_infantcry_train_synth_strong_train_synth_trainval_"
+        "infantcry_2306_8f49abe409.wav"
+    ),
+    "non_cry": "urbansound8k_audio_fold10_197554_2_0_23_96ccb8c280.wav",
+}
+
+# Absolute offsets keep both firmware runs on the same acoustic timeline. The
+# 60-second quiet phases allow the low-power firmware to pass its ten-second
+# inactivity timeout and remain in deep sleep long enough to measure it.
+PHASES = (
+    {"name": "initial_silence", "start_seconds": 0.0, "end_seconds": 60.0},
+    {"name": "isolated_activity", "start_seconds": 60.0, "end_seconds": 180.0},
+    {"name": "recovery_silence_1", "start_seconds": 180.0, "end_seconds": 240.0},
+    {"name": "dense_activity", "start_seconds": 240.0, "end_seconds": 360.0},
+    {"name": "recovery_silence_2", "start_seconds": 360.0, "end_seconds": 420.0},
+    {"name": "mixed_activity", "start_seconds": 420.0, "end_seconds": 540.0},
+    {"name": "final_silence", "start_seconds": 540.0, "end_seconds": 600.0},
+)
+
+# Cry items are intended to exercise inference, post-trigger capture, and Wi-Fi
+# upload. Non-cry items exercise wake/listen/inference without an expected ML
+# upload. Acoustic behavior must still be confirmed from the device logs.
+EVENT_SPECS = (
+    (60.0, "non_cry_01", "wake_and_infer"),
+    (85.0, "cry_01", "infer_capture_and_upload_if_detected"),
+    (110.0, "non_cry_02", "wake_and_infer"),
+    (130.0, "cry_02", "infer_capture_and_upload_if_detected"),
+    (155.0, "cry_03", "infer_capture_and_upload_if_detected"),
+    (240.0, "non_cry_03", "wake_and_infer"),
+    (255.0, "non_cry_04", "remain_awake_and_infer"),
+    (275.0, "cry_04", "infer_capture_and_upload_if_detected"),
+    (292.0, "cry_05", "remain_awake_capture_and_upload_if_detected"),
+    (315.0, "non_cry_05", "remain_awake_and_infer"),
+    (335.0, "cry_06", "infer_capture_and_upload_if_detected"),
+    (420.0, "cry_01", "wake_capture_and_upload_if_detected"),
+    (435.0, "cry_02", "remain_awake_capture_and_upload_if_detected"),
+    (455.0, "non_cry_01", "remain_awake_and_infer"),
+    (475.0, "cry_03", "infer_capture_and_upload_if_detected"),
+    (500.0, "non_cry_02", "wake_and_infer"),
+    (530.0, "cry_04", "infer_capture_and_upload_if_detected"),
+)
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, indent=2, sort_keys=True) + "\n"
+
+
+def source_duration_seconds(path: Path) -> float:
+    with wave.open(str(path), "rb") as source:
+        validate_wav_format(path, source)
+        return source.getnframes() / source.getframerate()
+
+
+def validate_wav_format(path: Path, wav_file: wave.Wave_read) -> None:
+    received = (
+        wav_file.getnchannels(),
+        wav_file.getsampwidth(),
+        wav_file.getframerate(),
+        wav_file.getcomptype(),
+    )
+    expected = (
+        EXPECTED_CHANNELS,
+        EXPECTED_SAMPLE_WIDTH,
+        EXPECTED_SAMPLE_RATE,
+        "NONE",
+    )
+    if received != expected:
+        raise ValueError(
+            f"Expected mono PCM16 {EXPECTED_SAMPLE_RATE} Hz WAV, got {received}: {path}"
+        )
+
+
+def collect_sources(dataset_root: Path, label: str) -> list[Path]:
+    label_root = dataset_root / label
+    if not label_root.is_dir():
+        raise FileNotFoundError(f"Missing dataset directory: {label_root}")
+    files = sorted(label_root.glob("*.wav"))
+    if not files:
+        raise FileNotFoundError(f"No WAV files found under {label_root}")
+    return files
+
+
+def stable_rank(path: Path, dataset_root: Path, label: str, seed: int) -> str:
+    relative = path.relative_to(dataset_root).as_posix()
+    value = f"{SCENARIO_ID}:{seed}:{label}:{relative}".encode()
+    return hashlib.sha256(value).hexdigest()
+
+
+def select_sources(
+    dataset_root: Path,
+    *,
+    label: str,
+    count: int,
+    seed: int,
+) -> list[Path]:
+    files = collect_sources(dataset_root, label)
+    preferred = dataset_root / label / PREFERRED_SOURCE_NAMES[label]
+    selected = [preferred] if preferred.is_file() else []
+    remaining = [path for path in files if path not in selected]
+    if label == "cry":
+        strong = [path for path in remaining if "synth_strong" in path.name]
+        other = [path for path in remaining if path not in strong]
+        remaining = sorted(
+            strong,
+            key=lambda path: stable_rank(path, dataset_root, label, seed),
+        ) + sorted(
+            other,
+            key=lambda path: stable_rank(path, dataset_root, label, seed),
+        )
+    else:
+        remaining.sort(key=lambda path: stable_rank(path, dataset_root, label, seed))
+    selected.extend(remaining[: count - len(selected)])
+    if len(selected) != count:
+        raise ValueError(f"Need {count} {label} sources, found {len(selected)}")
+    return selected
+
+
+def create_looped_asset(source_path: Path, target_path: Path, duration: float) -> int:
+    with wave.open(str(source_path), "rb") as source:
+        validate_wav_format(source_path, source)
+        source_frames = source.readframes(source.getnframes())
+        frame_width = source.getnchannels() * source.getsampwidth()
+        target_frame_count = round(duration * source.getframerate())
+        target_byte_count = target_frame_count * frame_width
+        if not source_frames:
+            raise ValueError(f"Cannot loop an empty WAV: {source_path}")
+        repetitions, remainder = divmod(target_byte_count, len(source_frames))
+        target_frames = source_frames * repetitions + source_frames[:remainder]
+        parameters = source.getparams()._replace(nframes=target_frame_count)
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = target_path.with_suffix(".wav.tmp")
+    with wave.open(str(temporary_path), "wb") as target:
+        target.setparams(parameters)
+        target.writeframes(target_frames)
+    os.replace(temporary_path, target_path)
+    return target_frame_count
+
+
+def prepare_scenario(
+    scenario_dir: Path,
+    dataset_root: Path,
+    *,
+    seed: int,
+    volume: float,
+) -> dict[str, Any]:
+    manifest_path = scenario_dir / MANIFEST_NAME
+    if manifest_path.exists():
+        raise FileExistsError(
+            f"Scenario already exists: {manifest_path}. Reuse it for both runs or "
+            "choose a new --scenario-dir."
+        )
+    if not 0.0 < volume <= 4.0:
+        raise ValueError("Playback volume must be greater than zero and at most 4.0")
+
+    selected = {
+        "cry": select_sources(dataset_root, label="cry", count=6, seed=seed),
+        "non_cry": select_sources(
+            dataset_root,
+            label="non_cry",
+            count=5,
+            seed=seed,
+        ),
+    }
+    samples: dict[str, dict[str, Any]] = {}
+    for label, paths in selected.items():
+        duration = 10.0 if label == "cry" else 8.0
+        for index, source_path in enumerate(paths, start=1):
+            sample_id = f"{label}_{index:02d}"
+            asset_relative = Path("assets") / f"{sample_id}.wav"
+            asset_path = scenario_dir / asset_relative
+            frame_count = create_looped_asset(source_path, asset_path, duration)
+            samples[sample_id] = {
+                "label": label,
+                "source_relative_path": source_path.relative_to(
+                    dataset_root
+                ).as_posix(),
+                "source_sha256": sha256(source_path),
+                "source_duration_seconds": source_duration_seconds(source_path),
+                "asset_relative_path": asset_relative.as_posix(),
+                "asset_sha256": sha256(asset_path),
+                "duration_seconds": duration,
+                "sample_rate_hz": EXPECTED_SAMPLE_RATE,
+                "frames": frame_count,
+            }
+
+    events = []
+    for index, (offset, sample_id, intended_activity) in enumerate(
+        EVENT_SPECS,
+        start=1,
+    ):
+        sample = samples[sample_id]
+        events.append(
+            {
+                "index": index,
+                "start_seconds": offset,
+                "end_seconds": offset + sample["duration_seconds"],
+                "sample_id": sample_id,
+                "label": sample["label"],
+                "intended_activity": intended_activity,
+            }
+        )
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "scenario_id": SCENARIO_ID,
+        "duration_seconds": SCENARIO_DURATION_SECONDS,
+        "seed": seed,
+        "playback": {
+            "player": "afplay",
+            "software_volume": volume,
+            "rate": 1.0,
+        },
+        "dataset_root_at_preparation": str(dataset_root),
+        "prepared_at_utc": utc_now(),
+        "phases": list(PHASES),
+        "samples": samples,
+        "events": events,
+    }
+    validate_manifest(manifest, scenario_dir, verify_assets=True)
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(canonical_json(manifest), encoding="utf-8")
+    return manifest
+
+
+def load_scenario(scenario_dir: Path) -> dict[str, Any]:
+    manifest_path = scenario_dir / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {manifest_path}. Run once with --prepare-only first."
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    validate_manifest(manifest, scenario_dir, verify_assets=True)
+    return manifest
+
+
+def validate_manifest(
+    manifest: dict[str, Any],
+    scenario_dir: Path,
+    *,
+    verify_assets: bool,
+) -> None:
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("Unsupported scenario manifest schema")
+    if manifest.get("scenario_id") != SCENARIO_ID:
+        raise ValueError("Unexpected scenario identifier")
+    if float(manifest.get("duration_seconds", -1)) != SCENARIO_DURATION_SECONDS:
+        raise ValueError("The scenario must last exactly 600 seconds")
+    if manifest.get("phases") != list(PHASES):
+        raise ValueError("The locked scenario phases have changed")
+
+    samples = manifest.get("samples")
+    events = manifest.get("events")
+    if not isinstance(samples, dict) or not isinstance(events, list):
+        raise TypeError("Manifest samples and events must be objects and arrays")
+    if len(events) != len(EVENT_SPECS):
+        raise ValueError("The locked event count has changed")
+
+    previous_end = 0.0
+    for expected_index, (event, expected_spec) in enumerate(
+        zip(events, EVENT_SPECS, strict=True),
+        start=1,
+    ):
+        offset, sample_id, intended_activity = expected_spec
+        if event.get("index") != expected_index:
+            raise ValueError("Event indices must be sequential")
+        if (
+            float(event.get("start_seconds", -1)) != offset
+            or event.get("sample_id") != sample_id
+            or event.get("intended_activity") != intended_activity
+        ):
+            raise ValueError(f"Locked event {expected_index} has changed")
+        sample = samples.get(sample_id)
+        if not isinstance(sample, dict):
+            raise TypeError(f"Missing or invalid sample metadata: {sample_id}")
+        start = float(event["start_seconds"])
+        end = float(event["end_seconds"])
+        expected_end = start + float(sample["duration_seconds"])
+        if end != expected_end or start < previous_end:
+            raise ValueError(f"Invalid timing for event {expected_index}")
+        if end > SCENARIO_DURATION_SECONDS:
+            raise ValueError(f"Event {expected_index} exceeds the scenario duration")
+        previous_end = end
+
+    if float(events[0]["start_seconds"]) != 60.0:
+        raise ValueError("The scenario must begin with 60 seconds of silence")
+    if float(events[-1]["end_seconds"]) != 540.0:
+        raise ValueError("The scenario must end with 60 seconds of silence")
+
+    if verify_assets:
+        for sample_id, sample in samples.items():
+            asset_path = scenario_dir / sample["asset_relative_path"]
+            if not asset_path.is_file():
+                raise FileNotFoundError(f"Missing locked asset: {asset_path}")
+            if sha256(asset_path) != sample["asset_sha256"]:
+                raise ValueError(f"Asset hash changed: {sample_id}")
+            with wave.open(str(asset_path), "rb") as asset:
+                validate_wav_format(asset_path, asset)
+                duration = asset.getnframes() / asset.getframerate()
+            if duration != float(sample["duration_seconds"]):
+                raise ValueError(f"Asset duration changed: {sample_id}")
+
+
+def print_timeline(manifest: dict[str, Any], scenario_dir: Path) -> None:
+    print(
+        f"Scenario {manifest['scenario_id']}: "
+        f"{manifest['duration_seconds']:.0f}s, {len(manifest['events'])} events, "
+        f"volume={manifest['playback']['software_volume']:.3f}"
+    )
+    for phase in manifest["phases"]:
+        print(
+            f"PHASE {phase['start_seconds']:6.1f}-{phase['end_seconds']:6.1f}s "
+            f"{phase['name']}"
+        )
+    for event in manifest["events"]:
+        sample = manifest["samples"][event["sample_id"]]
+        print(
+            f"EVENT {event['index']:02d} at={event['start_seconds']:6.1f}s "
+            f"duration={sample['duration_seconds']:4.1f}s label={event['label']:7s} "
+            f"sample={event['sample_id']} activity={event['intended_activity']} "
+            f"asset={scenario_dir / sample['asset_relative_path']}"
+        )
+
+
+def resolve_executable(value: str) -> str:
+    if "/" in value:
+        path = Path(value).expanduser().resolve()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    else:
+        resolved = shutil.which(value)
+        if resolved:
+            return resolved
+    raise FileNotFoundError(f"Playback executable not found: {value}")
+
+
+def wait_until(deadline: float) -> None:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        time.sleep(min(remaining, 1.0))
+
+
+def emit_log(handle: Any, event: dict[str, Any]) -> None:
+    handle.write(json.dumps(event, sort_keys=True) + "\n")
+    handle.flush()
+
+
+def play_asset(player: str, asset_path: Path, volume: float) -> int:
+    process = subprocess.Popen(
+        [player, "-v", f"{volume:.3f}", str(asset_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _, stderr = process.communicate()
+    except BaseException:
+        process.terminate()
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        raise
+    if process.returncode != 0:
+        raise RuntimeError(
+            f"Playback failed with code {process.returncode}: {stderr.strip()}"
+        )
+    return process.returncode
+
+
+def run_scenario(
+    manifest: dict[str, Any],
+    scenario_dir: Path,
+    *,
+    variant: str,
+    countdown_seconds: float,
+    player_value: str,
+) -> int:
+    if countdown_seconds < 0.0:
+        raise ValueError("Countdown must not be negative")
+    player = resolve_executable(player_value)
+    runs_dir = scenario_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = runs_dir / f"{variant}.jsonl"
+    if log_path.exists():
+        raise FileExistsError(
+            f"Run log already exists: {log_path}. Use a fresh scenario directory "
+            "instead of overwriting a comparison run."
+        )
+
+    manifest_path = scenario_dir / MANIFEST_NAME
+    manifest_sha256 = sha256(manifest_path)
+    volume = float(manifest["playback"]["software_volume"])
+    caffeinate_path = shutil.which("caffeinate")
+    if caffeinate_path:
+        subprocess.Popen(
+            [caffeinate_path, "-dimsu", "-w", str(os.getpid())],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    print(
+        f"Run variant={variant} starts in {countdown_seconds:.1f}s. "
+        "Keep speaker position, system output volume, and comparator setting fixed.",
+        flush=True,
+    )
+    time.sleep(countdown_seconds)
+
+    with log_path.open("x", encoding="utf-8") as log_handle:
+        started_monotonic = time.monotonic()
+        emit_log(
+            log_handle,
+            {
+                "event": "scenario_started",
+                "wall_time_utc": utc_now(),
+                "variant": variant,
+                "scenario_id": manifest["scenario_id"],
+                "scenario_sha256": manifest_sha256,
+                "planned_duration_seconds": SCENARIO_DURATION_SECONDS,
+                "player": player,
+                "software_volume": volume,
+            },
+        )
+        print(
+            f"TEST_START variant={variant} utc={utc_now()} "
+            f"duration={SCENARIO_DURATION_SECONDS:.1f}s "
+            f"manifest_sha256={manifest_sha256}",
+            flush=True,
+        )
+        maximum_start_drift = 0.0
+        completed_events = 0
+        try:
+            for event in manifest["events"]:
+                planned_start = float(event["start_seconds"])
+                wait_until(started_monotonic + planned_start)
+                actual_start = time.monotonic() - started_monotonic
+                start_drift = actual_start - planned_start
+                maximum_start_drift = max(maximum_start_drift, abs(start_drift))
+                sample = manifest["samples"][event["sample_id"]]
+                asset_path = scenario_dir / sample["asset_relative_path"]
+                print(
+                    f"PLAY index={event['index']:02d} planned={planned_start:.3f}s "
+                    f"actual={actual_start:.3f}s drift={start_drift:+.3f}s "
+                    f"label={event['label']} sample={event['sample_id']}",
+                    flush=True,
+                )
+                emit_log(
+                    log_handle,
+                    {
+                        "event": "playback_started",
+                        "wall_time_utc": utc_now(),
+                        "index": event["index"],
+                        "label": event["label"],
+                        "sample_id": event["sample_id"],
+                        "planned_start_seconds": planned_start,
+                        "actual_start_seconds": actual_start,
+                        "start_drift_seconds": start_drift,
+                        "asset_sha256": sample["asset_sha256"],
+                    },
+                )
+                play_asset(player, asset_path, volume)
+                actual_end = time.monotonic() - started_monotonic
+                completed_events += 1
+                emit_log(
+                    log_handle,
+                    {
+                        "event": "playback_finished",
+                        "wall_time_utc": utc_now(),
+                        "index": event["index"],
+                        "sample_id": event["sample_id"],
+                        "actual_end_seconds": actual_end,
+                        "actual_playback_seconds": actual_end - actual_start,
+                    },
+                )
+            wait_until(started_monotonic + SCENARIO_DURATION_SECONDS)
+        except BaseException as error:
+            emit_log(
+                log_handle,
+                {
+                    "event": "scenario_aborted",
+                    "wall_time_utc": utc_now(),
+                    "elapsed_seconds": time.monotonic() - started_monotonic,
+                    "completed_events": completed_events,
+                    "error": f"{type(error).__name__}: {error}",
+                },
+            )
+            raise
+
+        elapsed = time.monotonic() - started_monotonic
+        timing_valid = (
+            maximum_start_drift <= MAX_START_DRIFT_SECONDS
+            and abs(elapsed - SCENARIO_DURATION_SECONDS) <= MAX_START_DRIFT_SECONDS
+        )
+        emit_log(
+            log_handle,
+            {
+                "event": "scenario_finished",
+                "wall_time_utc": utc_now(),
+                "elapsed_seconds": elapsed,
+                "completed_events": completed_events,
+                "maximum_start_drift_seconds": maximum_start_drift,
+                "timing_valid": timing_valid,
+            },
+        )
+    print(
+        f"TEST_END variant={variant} elapsed={elapsed:.3f}s "
+        f"max_start_drift={maximum_start_drift:.3f}s "
+        f"timing_valid={str(timing_valid).lower()} log={log_path}",
+        flush=True,
+    )
+    return 0 if timing_valid else 2
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Prepare once, then reuse the same directory for both firmware variants:
+
+  %(prog)s --scenario-dir ./esp32-power-10min --prepare-only
+  %(prog)s --scenario-dir ./esp32-power-10min --variant always-on
+  %(prog)s --scenario-dir ./esp32-power-10min --variant low-power
+""",
+    )
+    parser.add_argument(
+        "--scenario-dir",
+        type=Path,
+        required=True,
+        help="Directory containing the locked manifest, prepared WAV assets, and run logs",
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=DEFAULT_DATASET_ROOT,
+        help="Normalized dataset root used only when preparing a new scenario",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        help=f"Deterministic source-selection seed (new scenario default: {DEFAULT_SEED})",
+    )
+    parser.add_argument(
+        "--volume",
+        type=float,
+        help=f"Locked afplay software volume (new scenario default: {DEFAULT_VOLUME})",
+    )
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Create or validate the locked scenario without starting the ten-minute run",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print and validate the timeline without waiting or playing audio",
+    )
+    parser.add_argument(
+        "--variant",
+        choices=("always-on", "low-power"),
+        help="Firmware variant under test; required for an actual playback run",
+    )
+    parser.add_argument(
+        "--countdown-seconds",
+        type=float,
+        default=10.0,
+        help="Setup countdown before the measured 600-second timeline begins",
+    )
+    parser.add_argument(
+        "--player",
+        default="afplay",
+        help="Audio playback executable (the scenario is validated with macOS afplay)",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    scenario_dir = args.scenario_dir.expanduser().resolve()
+    manifest_path = scenario_dir / MANIFEST_NAME
+    if manifest_path.exists():
+        manifest = load_scenario(scenario_dir)
+        if args.volume is not None and args.volume != float(
+            manifest["playback"]["software_volume"]
+        ):
+            raise ValueError(
+                "--volume differs from the locked manifest. Use the same scenario "
+                "directory unchanged for both variants."
+            )
+        if args.seed is not None and args.seed != int(manifest["seed"]):
+            raise ValueError(
+                "--seed differs from the locked manifest. Use the same scenario "
+                "directory unchanged for both variants."
+            )
+        action = "Validated"
+    else:
+        manifest = prepare_scenario(
+            scenario_dir,
+            args.dataset_root.expanduser().resolve(),
+            seed=DEFAULT_SEED if args.seed is None else args.seed,
+            volume=DEFAULT_VOLUME if args.volume is None else args.volume,
+        )
+        action = "Prepared"
+    print(f"{action} locked scenario: {manifest_path}")
+    print_timeline(manifest, scenario_dir)
+    if args.prepare_only or args.dry_run:
+        return 0
+    if args.variant is None:
+        raise ValueError("--variant is required for an actual ten-minute run")
+    return run_scenario(
+        manifest,
+        scenario_dir,
+        variant=args.variant,
+        countdown_seconds=args.countdown_seconds,
+        player_value=args.player,
+    )
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        raise SystemExit(130) from None
