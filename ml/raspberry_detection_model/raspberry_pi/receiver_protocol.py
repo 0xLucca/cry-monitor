@@ -14,6 +14,7 @@ PCM2_HEADER_SIZE = struct.calcsize(PCM2_HEADER_FORMAT)
 MAX_CLIP_SECONDS = 30
 CONNECTIVITY_REQUEST = b"CMP1"
 CONNECTIVITY_RESPONSE = b"CMO1"
+CLIP_RECEIVED_RESPONSE = b"CMO2"
 
 
 def receive_exact(connection: socket.socket, length: int) -> bytes:

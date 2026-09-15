@@ -12,10 +12,13 @@ RUNTIME = Path(__file__).resolve().parents[1] / "raspberry_pi"
 sys.path.insert(0, str(RUNTIME))
 
 from cry_event_service import mqtt_credentials_from_environment  # noqa: E402
-from receiver_protocol import receive_clip  # noqa: E402
+from receiver_protocol import CLIP_RECEIVED_RESPONSE, receive_clip  # noqa: E402
 
 
 class ReceiverProtocolTest(unittest.TestCase):
+    def test_clip_acknowledgement_has_fixed_wire_value(self) -> None:
+        self.assertEqual(CLIP_RECEIVED_RESPONSE, b"CMO2")
+
     def test_pcm1_accepts_a_pre_read_magic(self) -> None:
         sender, receiver = socket.socketpair()
         try:

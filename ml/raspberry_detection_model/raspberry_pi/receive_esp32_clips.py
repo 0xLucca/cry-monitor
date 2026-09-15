@@ -22,6 +22,7 @@ from cry_event_service import (
     mqtt_credentials_from_environment,
 )
 from receiver_protocol import (
+    CLIP_RECEIVED_RESPONSE,
     CONNECTIVITY_REQUEST,
     CONNECTIVITY_RESPONSE,
     receive_clip,
@@ -373,6 +374,10 @@ def main() -> int:
                             continue
 
                         esp32_metadata, payload = receive_clip(connection, magic)
+                        # Confirm receipt before running inference. The ESP32 waits
+                        # for this acknowledgement so it cannot close TLS while
+                        # the final TCP records are still queued locally.
+                        connection.sendall(CLIP_RECEIVED_RESPONSE)
                         record = classify_clip(
                             detector=detector,
                             type_classifier=type_classifier,

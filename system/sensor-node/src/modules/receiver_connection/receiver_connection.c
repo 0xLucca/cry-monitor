@@ -7,6 +7,9 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_tls.h"
+#include "esp_tls_errors.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lwip/inet.h"
 #include "mbedtls/ssl_ciphersuites.h"
 #include "mdns.h"
@@ -16,6 +19,11 @@ static const int RECEIVER_CIPHERSUITES[] = {
     MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
     0,
 };
+
+#define RECEIVER_TLS_WRITE_CHUNK_BYTES 4096U
+#define RECEIVER_TLS_TRANSIENT_RETRIES 100U
+
+static const uint8_t RECEIVER_CLIP_ACK[] = {'C', 'M', 'O', '2'};
 
 typedef struct __attribute__((packed)) {
     char magic[4];
@@ -119,11 +127,29 @@ static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const c
 static bool tls_write_all(esp_tls_t *tls, const void *data, size_t length)
 {
     const uint8_t *cursor = data;
+    unsigned transient_retries = 0;
     while (length > 0) {
-        ssize_t written = esp_tls_conn_write(tls, cursor, length);
+        const size_t chunk_length = length > RECEIVER_TLS_WRITE_CHUNK_BYTES ?
+            RECEIVER_TLS_WRITE_CHUNK_BYTES : length;
+        ssize_t written = esp_tls_conn_write(tls, cursor, chunk_length);
+        if (written == ESP_TLS_ERR_SSL_WANT_READ ||
+            written == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            if (++transient_retries > RECEIVER_TLS_TRANSIENT_RETRIES) {
+                ESP_LOGE(TAG, "TLS write retry limit reached; remaining=%u", (unsigned) length);
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
         if (written <= 0) {
+            ESP_LOGE(
+                TAG,
+                "TLS write failed result=%d remaining=%u",
+                (int) written,
+                (unsigned) length);
             return false;
         }
+        transient_retries = 0;
         cursor += written;
         length -= (size_t) written;
     }
@@ -133,11 +159,27 @@ static bool tls_write_all(esp_tls_t *tls, const void *data, size_t length)
 static bool tls_read_exact(esp_tls_t *tls, void *data, size_t length)
 {
     uint8_t *cursor = data;
+    unsigned transient_retries = 0;
     while (length > 0) {
         ssize_t received = esp_tls_conn_read(tls, cursor, length);
+        if (received == ESP_TLS_ERR_SSL_WANT_READ ||
+            received == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            if (++transient_retries > RECEIVER_TLS_TRANSIENT_RETRIES) {
+                ESP_LOGE(TAG, "TLS read retry limit reached; remaining=%u", (unsigned) length);
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
         if (received <= 0) {
+            ESP_LOGE(
+                TAG,
+                "TLS read failed result=%d remaining=%u",
+                (int) received,
+                (unsigned) length);
             return false;
         }
+        transient_retries = 0;
         cursor += received;
         length -= (size_t) received;
     }
@@ -305,9 +347,12 @@ esp_err_t receiver_connection_send_pcm1(
         return ESP_FAIL;
     }
 
+    uint8_t acknowledgement[sizeof(RECEIVER_CLIP_ACK)] = {};
     bool sent = tls_write_all(tls, &header, sizeof(header)) &&
         tls_write_all(tls, first_segment, first_segment_samples * sizeof(*first_segment)) &&
-        tls_write_all(tls, second_segment, second_segment_samples * sizeof(*second_segment));
+        tls_write_all(tls, second_segment, second_segment_samples * sizeof(*second_segment)) &&
+        tls_read_exact(tls, acknowledgement, sizeof(acknowledgement)) &&
+        memcmp(acknowledgement, RECEIVER_CLIP_ACK, sizeof(acknowledgement)) == 0;
     esp_tls_conn_destroy(tls);
     if (!sent) {
         set_error(error, error_size, "TLS PCM upload failed");
@@ -357,8 +402,11 @@ esp_err_t receiver_connection_send_pcm2(
         return ESP_FAIL;
     }
 
+    uint8_t acknowledgement[sizeof(RECEIVER_CLIP_ACK)] = {};
     bool sent = tls_write_all(tls, &header, sizeof(header)) &&
-        tls_write_all(tls, samples, sample_count * sizeof(*samples));
+        tls_write_all(tls, samples, sample_count * sizeof(*samples)) &&
+        tls_read_exact(tls, acknowledgement, sizeof(acknowledgement)) &&
+        memcmp(acknowledgement, RECEIVER_CLIP_ACK, sizeof(acknowledgement)) == 0;
     esp_tls_conn_destroy(tls);
     if (!sent) {
         set_error(error, error_size, "TLS PCM upload failed");
