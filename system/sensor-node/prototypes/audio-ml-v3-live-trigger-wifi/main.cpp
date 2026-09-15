@@ -69,9 +69,7 @@ constexpr size_t kInferenceTaskStackBytes = 12288;
 constexpr TickType_t kAudioReadTimeoutTicks = pdMS_TO_TICKS(1000);
 constexpr int kTriggerConnectAttempts = 5;
 constexpr int kTriggerConnectRetryDelayMs = 250;
-#if SENSOR_NODE_LOW_POWER_TRIGGER
 constexpr int kWifiDhcpTimeoutMs = 15000;
-#endif
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
 constexpr int kTriggerSocketTimeoutSeconds = 5;
 constexpr int kTriggerConnectTimeoutSeconds = 3;
@@ -537,6 +535,7 @@ static bool wait_for_wifi_connection(TickType_t timeout_ticks)
 
 #else
 
+#if SENSOR_NODE_LOW_POWER_TRIGGER
 static bool start_wifi_for_upload(void)
 {
     print_status("WIFI_RADIO_STARTING");
@@ -553,6 +552,7 @@ static void stop_wifi_after_upload(void)
     wifi_station_stop_driver(&s_wifi_provisioning.station);
     print_status("WIFI_RADIO_OFF");
 }
+#endif
 
 static bool wait_for_wifi_connection(TickType_t timeout_ticks)
 {
@@ -1233,7 +1233,16 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(wifi_provisioning_get_receiver_credentials(
         &s_wifi_provisioning,
         &s_receiver_credentials));
+#if SENSOR_NODE_LOW_POWER_TRIGGER
     print_status("WIFI_RADIO_OFF");
+#else
+    ESP_ERROR_CHECK(wifi_provisioning_connect_saved(&s_wifi_provisioning));
+    ESP_ERROR_CHECK(
+        wait_for_wifi_connection(pdMS_TO_TICKS(kWifiDhcpTimeoutMs))
+            ? ESP_OK
+            : ESP_ERR_TIMEOUT);
+    print_status("WIFI_CONNECTED");
+#endif
 #endif
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the locked ten-minute acoustic scenario for ESP32 power comparisons."""
+"""Run locked acoustic scenarios for ESP32 power comparisons."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-SCENARIO_ID = "esp32-power-comparison-10min-v1"
+SCENARIO_ID = "esp32-power-comparison-10min-v2"
 SCENARIO_DURATION_SECONDS = 600.0
+INITIAL_SILENCE_SECONDS = 60.0
+FINAL_SILENCE_START_SECONDS = 540.0
 DEFAULT_SEED = 20260903
 DEFAULT_VOLUME = 3.0
 EXPECTED_SAMPLE_RATE = 16_000
@@ -34,12 +36,34 @@ DEFAULT_DATASET_ROOT = (
 )
 MANIFEST_NAME = "scenario.json"
 
+# These six original Donate-a-Cry recordings contain infant crying rather than
+# the synthetic ICSD mixtures used by v1, which could include adult speech.
+# They come from distinct recording families and are among the highest-scoring
+# held-out Donate-a-Cry examples for the deployed v3 trigger model.
 PREFERRED_SOURCE_NAMES = {
     "cry": (
-        "icsd_infantcry_train_synth_strong_train_synth_trainval_"
-        "infantcry_2306_8f49abe409.wav"
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_discomfort_"
+        "10a40438_09aa_4a21_83b4_8119f03f7a11_1430925142_1_0_f_26_dc_"
+        "585aea2fe1.wav",
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_hungry_"
+        "f4a0c710_ac2d_42e0_8ea9_3e4cac31ee20_1430318400_1_0_m_04_hu_"
+        "8e4cdf7225.wav",
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_tired_"
+        "06c4cfa2_7fa6_4fda_91a1_ea186a4acc64_1430029237378_1_7_f_26_ti_"
+        "a16157c8a9.wav",
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_hungry_"
+        "cde108d0_62c3_47f8_82c4_233c9fba5cdd_1436884444242_1_7_m_48_hu_"
+        "3ac34f8303.wav",
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_hungry_"
+        "5728ddd6_149b_412f_a14b_c29b9b5e415f_1432635047_1_0_m_26_hu_"
+        "addc1995dc.wav",
+        "donateacry_donateacry_corpus_cleaned_and_updated_data_discomfort_"
+        "d1cb71f9_ef76_49b3_a703_41d557444d21_1436863419_1_1_f_26_dc_"
+        "7d95816de1.wav",
     ),
-    "non_cry": "urbansound8k_audio_fold10_197554_2_0_23_96ccb8c280.wav",
+    "non_cry": (
+        "urbansound8k_audio_fold10_197554_2_0_23_96ccb8c280.wav",
+    ),
 }
 
 # Absolute offsets keep both firmware runs on the same acoustic timeline. The
@@ -77,6 +101,32 @@ EVENT_SPECS = (
     (500.0, "non_cry_02", "wake_and_infer"),
     (530.0, "cry_04", "infer_capture_and_upload_if_detected"),
 )
+
+
+def configure_one_minute_smoke_test() -> None:
+    """Select a short deterministic profile without changing the locked test."""
+    global SCENARIO_ID
+    global SCENARIO_DURATION_SECONDS
+    global INITIAL_SILENCE_SECONDS
+    global FINAL_SILENCE_START_SECONDS
+    global PHASES
+    global EVENT_SPECS
+
+    SCENARIO_ID = "esp32-power-comparison-smoke-1min-v2"
+    SCENARIO_DURATION_SECONDS = 60.0
+    INITIAL_SILENCE_SECONDS = 15.0
+    FINAL_SILENCE_START_SECONDS = 46.0
+    PHASES = (
+        {"name": "initial_silence", "start_seconds": 0.0, "end_seconds": 15.0},
+        {"name": "non_cry_activity", "start_seconds": 15.0, "end_seconds": 23.0},
+        {"name": "recovery_silence", "start_seconds": 23.0, "end_seconds": 36.0},
+        {"name": "cry_activity", "start_seconds": 36.0, "end_seconds": 46.0},
+        {"name": "final_silence", "start_seconds": 46.0, "end_seconds": 60.0},
+    )
+    EVENT_SPECS = (
+        (15.0, "non_cry_01", "wake_and_infer"),
+        (36.0, "cry_01", "wake_capture_and_upload_if_detected"),
+    )
 
 
 def utc_now() -> str:
@@ -144,21 +194,16 @@ def select_sources(
     seed: int,
 ) -> list[Path]:
     files = collect_sources(dataset_root, label)
-    preferred = dataset_root / label / PREFERRED_SOURCE_NAMES[label]
-    selected = [preferred] if preferred.is_file() else []
+    preferred = [
+        dataset_root / label / name for name in PREFERRED_SOURCE_NAMES[label]
+    ]
+    selected = [path for path in preferred if path.is_file()][:count]
     remaining = [path for path in files if path not in selected]
     if label == "cry":
-        strong = [path for path in remaining if "synth_strong" in path.name]
-        other = [path for path in remaining if path not in strong]
-        remaining = sorted(
-            strong,
-            key=lambda path: stable_rank(path, dataset_root, label, seed),
-        ) + sorted(
-            other,
-            key=lambda path: stable_rank(path, dataset_root, label, seed),
-        )
-    else:
-        remaining.sort(key=lambda path: stable_rank(path, dataset_root, label, seed))
+        remaining = [
+            path for path in remaining if path.name.startswith("donateacry_")
+        ]
+    remaining.sort(key=lambda path: stable_rank(path, dataset_root, label, seed))
     selected.extend(remaining[: count - len(selected)])
     if len(selected) != count:
         raise ValueError(f"Need {count} {label} sources, found {len(selected)}")
@@ -203,14 +248,14 @@ def prepare_scenario(
     if not 0.0 < volume <= 4.0:
         raise ValueError("Playback volume must be greater than zero and at most 4.0")
 
+    required_counts = {"cry": 0, "non_cry": 0}
+    for _, sample_id, _ in EVENT_SPECS:
+        label, index_text = sample_id.rsplit("_", 1)
+        required_counts[label] = max(required_counts[label], int(index_text))
     selected = {
-        "cry": select_sources(dataset_root, label="cry", count=6, seed=seed),
-        "non_cry": select_sources(
-            dataset_root,
-            label="non_cry",
-            count=5,
-            seed=seed,
-        ),
+        label: select_sources(dataset_root, label=label, count=count, seed=seed)
+        for label, count in required_counts.items()
+        if count > 0
     }
     samples: dict[str, dict[str, Any]] = {}
     for label, paths in selected.items():
@@ -295,7 +340,9 @@ def validate_manifest(
     if manifest.get("scenario_id") != SCENARIO_ID:
         raise ValueError("Unexpected scenario identifier")
     if float(manifest.get("duration_seconds", -1)) != SCENARIO_DURATION_SECONDS:
-        raise ValueError("The scenario must last exactly 600 seconds")
+        raise ValueError(
+            f"The scenario must last exactly {SCENARIO_DURATION_SECONDS:.0f} seconds"
+        )
     if manifest.get("phases") != list(PHASES):
         raise ValueError("The locked scenario phases have changed")
 
@@ -323,6 +370,12 @@ def validate_manifest(
         sample = samples.get(sample_id)
         if not isinstance(sample, dict):
             raise TypeError(f"Missing or invalid sample metadata: {sample_id}")
+        if event.get("label") == "cry" and not str(
+            sample.get("source_relative_path", "")
+        ).startswith("cry/donateacry_"):
+            raise ValueError(
+                f"Scenario v2 cry sample is not from Donate-a-Cry: {sample_id}"
+            )
         start = float(event["start_seconds"])
         end = float(event["end_seconds"])
         expected_end = start + float(sample["duration_seconds"])
@@ -332,10 +385,16 @@ def validate_manifest(
             raise ValueError(f"Event {expected_index} exceeds the scenario duration")
         previous_end = end
 
-    if float(events[0]["start_seconds"]) != 60.0:
-        raise ValueError("The scenario must begin with 60 seconds of silence")
-    if float(events[-1]["end_seconds"]) != 540.0:
-        raise ValueError("The scenario must end with 60 seconds of silence")
+    if float(events[0]["start_seconds"]) != INITIAL_SILENCE_SECONDS:
+        raise ValueError(
+            "The scenario initial silence duration has changed: "
+            f"expected {INITIAL_SILENCE_SECONDS:.0f} seconds"
+        )
+    if float(events[-1]["end_seconds"]) != FINAL_SILENCE_START_SECONDS:
+        raise ValueError(
+            "The scenario final silence start has changed: "
+            f"expected {FINAL_SILENCE_START_SECONDS:.0f} seconds"
+        )
 
     if verify_assets:
         for sample_id, sample in samples.items():
@@ -411,16 +470,36 @@ class PowerMonitorClient:
 
         if log_path.exists():
             raise FileExistsError(f"Power-monitor log already exists: {log_path}")
-        self.serial = serial.Serial(
-            port=port,
-            baudrate=baud,
-            timeout=0.1,
-            write_timeout=1.0,
-        )
-        # Release the common ESP32 auto-reset/boot strapping lines after the
-        # serial port opens. Opening a USB-UART adapter can reset the board.
-        self.serial.dtr = False
-        self.serial.rts = False
+        # Configure the boot/reset control lines before opening the port and keep
+        # them inactive afterward. Some USB-UART boards can still reset and
+        # briefly re-enumerate on open, so verify that the descriptor remains
+        # usable before starting the reader thread.
+        self.serial = None
+        last_open_error: BaseException | None = None
+        for attempt in range(3):
+            candidate = serial.Serial()
+            candidate.port = port
+            candidate.baudrate = baud
+            candidate.timeout = 0.1
+            candidate.write_timeout = 1.0
+            candidate.dtr = False
+            candidate.rts = False
+            try:
+                candidate.open()
+                time.sleep(0.5)
+                candidate.reset_input_buffer()
+                self.serial = candidate
+                break
+            except (OSError, serial.SerialException) as error:
+                last_open_error = error
+                if candidate.is_open:
+                    candidate.close()
+                if attempt < 2:
+                    time.sleep(1.0)
+        if self.serial is None:
+            raise RuntimeError(
+                f"Power-monitor serial port did not stabilize: {port}"
+            ) from last_open_error
         self.log_handle = log_path.open("x", encoding="utf-8")
         self.messages: queue.Queue[tuple[str, float]] = queue.Queue()
         self.stop_event = threading.Event()
@@ -458,7 +537,7 @@ class PowerMonitorClient:
                 }
                 with self.log_lock:
                     emit_log(self.log_handle, record)
-                if line.startswith(("PMON,ACK,", "PMON,ERROR,")):
+                if line.startswith(("PMON,ACK,", "PMON,ERROR,", "PMON,STATUS,")):
                     self.messages.put((line, received_monotonic))
         except OSError as error:
             if not self.stop_event.is_set():
@@ -510,14 +589,64 @@ class PowerMonitorClient:
                 )
                 break
             except TimeoutError:
-                # The first command is commonly lost while the board reboots
-                # after the host opens the USB-UART port.
+                # The first command can be lost while the USB-UART bridge and
+                # firmware console become ready.
                 continue
         if not line:
             raise TimeoutError("Power monitor did not respond to PING")
-        if line != "PMON,ACK,PING,1":
+        if line != "PMON,ACK,PING,2":
             raise RuntimeError(f"Unsupported power-monitor protocol: {line}")
         return line
+
+    def wait_for_zero_calibration(
+        self,
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_seconds
+        last_status = ""
+        while time.monotonic() < deadline:
+            status = self.read_status(
+                timeout_seconds=min(0.5, deadline - time.monotonic())
+            )
+            last_status = str(status["status"])
+            if status["zero_valid"]:
+                return status
+            time.sleep(0.1)
+        raise RuntimeError(
+            "Power monitor has no valid current offset. Its fixed boot offset "
+            "should normally be available immediately; send ZERO only when "
+            f"performing an explicit bus-off recalibration. Last status: {last_status}"
+        )
+
+    def read_status(self, timeout_seconds: float = 1.0) -> dict[str, Any]:
+        self._send("STATUS")
+        line, _ = self._wait_for(
+            "PMON,STATUS,",
+            "PMON,ERROR,",
+            timeout_seconds=timeout_seconds,
+        )
+        fields = line.split(",")
+        if len(fields) != 9:
+            raise RuntimeError(f"Malformed power-monitor STATUS response: {line}")
+        return {
+            "status": line,
+            "active": fields[2] == "ACTIVE",
+            "zero_valid": fields[6] == "ZERO_VALID",
+            "zero_offset_ma": float(fields[7]),
+            "bus_mv": float(fields[8]),
+        }
+
+    def require_powered_bus(self, minimum_bus_mv: float = 3000.0) -> dict[str, Any]:
+        status = self.read_status()
+        if not status["zero_valid"]:
+            raise RuntimeError("Power-monitor zero calibration was lost before START")
+        if float(status["bus_mv"]) < minimum_bus_mv:
+            raise RuntimeError(
+                "The measured ESP32-S3 supply is still off: "
+                f"INA219 bus={status['bus_mv']:.1f} mV, expected at least "
+                f"{minimum_bus_mv:.1f} mV. Turn the MB102 on during the countdown."
+            )
+        return status
 
     def start_run(self, run_id: str, scenario_sha256: str) -> dict[str, Any]:
         command = f"START {run_id} {scenario_sha256}"
@@ -627,12 +756,15 @@ def run_scenario(
         )
         try:
             handshake = power_monitor.handshake()
+            zero_calibration = power_monitor.wait_for_zero_calibration()
         except BaseException:
             power_monitor.close()
             raise
         print(
             f"Power monitor ready port={power_monitor_port} "
-            f"baud={power_monitor_baud} response={handshake} log={power_log_path}",
+            f"baud={power_monitor_baud} response={handshake} "
+            f"zero_offset_ma={zero_calibration['zero_offset_ma']:.6f} "
+            f"log={power_log_path}",
             flush=True,
         )
 
@@ -649,18 +781,24 @@ def run_scenario(
 
     print(
         f"Run variant={variant} starts in {countdown_seconds:.1f}s. "
-        "Keep speaker position, system output volume, and comparator setting fixed.",
+        "Keep speaker position, system output volume, and comparator setting fixed."
+        + (
+            " Keep the MB102 on; its voltage will be checked before TEST_START."
+            if power_monitor is not None
+            else ""
+        ),
         flush=True,
     )
     time.sleep(countdown_seconds)
 
     with log_path.open("x", encoding="utf-8") as log_handle:
         try:
-            power_sync = (
-                power_monitor.start_run(variant, manifest_sha256)
-                if power_monitor is not None
-                else None
-            )
+            if power_monitor is not None:
+                prestart_power_status = power_monitor.require_powered_bus()
+                power_sync = power_monitor.start_run(variant, manifest_sha256)
+                power_sync["prestart_status"] = prestart_power_status
+            else:
+                power_sync = None
         except BaseException:
             if power_monitor is not None:
                 power_monitor.close()
@@ -769,6 +907,10 @@ def run_scenario(
             maximum_start_drift <= MAX_START_DRIFT_SECONDS
             and abs(elapsed - SCENARIO_DURATION_SECONDS) <= MAX_START_DRIFT_SECONDS
         )
+        power_measurement_valid = (
+            power_summary is None or int(power_summary["errors"]) == 0
+        )
+        test_valid = timing_valid and power_measurement_valid
         emit_log(
             log_handle,
             {
@@ -778,6 +920,8 @@ def run_scenario(
                 "completed_events": completed_events,
                 "maximum_start_drift_seconds": maximum_start_drift,
                 "timing_valid": timing_valid,
+                "power_measurement_valid": power_measurement_valid,
+                "test_valid": test_valid,
                 "power_monitor_summary": power_summary,
             },
         )
@@ -786,10 +930,12 @@ def run_scenario(
     print(
         f"TEST_END variant={variant} elapsed={elapsed:.3f}s "
         f"max_start_drift={maximum_start_drift:.3f}s "
-        f"timing_valid={str(timing_valid).lower()} log={log_path}",
+        f"timing_valid={str(timing_valid).lower()} "
+        f"power_measurement_valid={str(power_measurement_valid).lower()} "
+        f"test_valid={str(test_valid).lower()} log={log_path}",
         flush=True,
     )
-    return 0 if timing_valid else 2
+    return 0 if test_valid else 2
 
 
 def parse_args() -> argparse.Namespace:
@@ -801,6 +947,7 @@ def parse_args() -> argparse.Namespace:
   %(prog)s --scenario-dir ./esp32-power-10min --prepare-only
   %(prog)s --scenario-dir ./esp32-power-10min --variant always-on
   %(prog)s --scenario-dir ./esp32-power-10min --variant low-power
+  %(prog)s --scenario-dir ./esp32-power-smoke-1min --smoke-test --variant low-power
 """,
     )
     parser.add_argument(
@@ -826,9 +973,14 @@ def parse_args() -> argparse.Namespace:
         help=f"Locked afplay software volume (new scenario default: {DEFAULT_VOLUME})",
     )
     parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Use the locked 60-second hardware smoke-test profile",
+    )
+    parser.add_argument(
         "--prepare-only",
         action="store_true",
-        help="Create or validate the locked scenario without starting the ten-minute run",
+        help="Create or validate the locked scenario without starting playback",
     )
     parser.add_argument(
         "--dry-run",
@@ -866,6 +1018,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.smoke_test:
+        configure_one_minute_smoke_test()
     scenario_dir = args.scenario_dir.expanduser().resolve()
     manifest_path = scenario_dir / MANIFEST_NAME
     if manifest_path.exists():
@@ -896,7 +1050,7 @@ def main() -> int:
     if args.prepare_only or args.dry_run:
         return 0
     if args.variant is None:
-        raise ValueError("--variant is required for an actual ten-minute run")
+        raise ValueError("--variant is required for an actual playback run")
     return run_scenario(
         manifest,
         scenario_dir,

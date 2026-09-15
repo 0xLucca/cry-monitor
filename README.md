@@ -14,3 +14,5 @@ Select an experiment from the repository root with `system/sensor-node/scripts/p
 [Repeat the firmware and audio experiments](system/sensor-node/prototypes/README.md).
 
 [Set up the Raspberry Pi receiver and Home Assistant](system/automation/deployment/README.md).
+
+[Repeat the INA219 current comparison](system/sensor-node/prototypes/ina219-power-monitor/README.md).
