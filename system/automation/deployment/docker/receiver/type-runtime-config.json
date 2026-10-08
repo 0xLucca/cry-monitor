@@ -1,4 +1,5 @@
 {
+  "type_abstention_threshold": 0.7,
   "model_sha256": "d6e6db5daaf3ca87ca77435a5a1cc59b5a84c6ec9c5f4eef7a59696322795495",
   "type_model_sha256": "17d71f00e8776b8d845012e7c2b61d2a6c5c09e3f9c185e82ef4f9abbc38d2ba",
   "shared_prefix_sha256": "0e3cdf98e9fea9c30cd9953f5b2d868fdd4a9cc54b91d3b214a4dedd627e41c8",

@@ -3,8 +3,8 @@
 
 The binary detector remains authoritative. This module only estimates a likely
 cry type after a clip has passed the cry / non-cry stage, and it returns
-``unknown`` when the calibrated confidence is below the validation-selected
-abstention threshold.
+``unknown`` when the calibrated confidence is below the deployment's
+abstention threshold (or the saved artifact threshold for offline evaluation).
 """
 
 from __future__ import annotations
@@ -141,7 +141,12 @@ class CryTypeClassifier:
         if labels != LABELS:
             raise RuntimeError(f"Unexpected label order: {labels}")
         self.temperature = float(metadata["temperature"])
-        self.abstention_threshold = float(metadata["abstention_threshold"])
+        # Keep training calibration immutable while honoring deployment policy.
+        self.abstention_threshold = float(
+            RUNTIME_CONFIG.get(
+                "type_abstention_threshold", metadata["abstention_threshold"]
+            )
+        )
         if self.temperature <= 0.0:
             raise RuntimeError("Calibration temperature must be positive")
         if not 0.0 <= self.abstention_threshold <= 1.0:
