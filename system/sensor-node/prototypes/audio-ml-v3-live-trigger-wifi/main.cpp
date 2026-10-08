@@ -37,6 +37,10 @@
 #define SENSOR_NODE_SECURE_CONNECTIVITY 0
 #endif
 
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+#include "power_sleep_gate.h"
+#endif
+
 #if SENSOR_NODE_SECURE_CONNECTIVITY
 extern "C" {
 #include "modules/provisioning_reset_button/provisioning_reset_button.h"
@@ -137,7 +141,7 @@ static portMUX_TYPE s_history_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_power_task_handle = NULL;
 static portMUX_TYPE s_sound_trigger_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_pending_sound_pulses = 0;
-static volatile bool s_pipeline_busy = false;
+static PowerSleepGate s_power_sleep_gate;
 static size_t s_trigger_pre_samples = 0;
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
 static bool s_wifi_should_run = false;
@@ -203,14 +207,9 @@ static void print_status(const char *status)
 }
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-static void set_pipeline_busy(bool busy)
-{
-    __atomic_store_n(&s_pipeline_busy, busy, __ATOMIC_RELEASE);
-}
-
 static bool pipeline_is_busy(void)
 {
-    return __atomic_load_n(&s_pipeline_busy, __ATOMIC_ACQUIRE);
+    return s_power_sleep_gate.pipeline_is_busy();
 }
 
 static uint32_t take_pending_sound_pulses(void)
@@ -318,8 +317,24 @@ static bool sleep_was_interrupted(void)
     return true;
 }
 
-static bool try_enter_deep_sleep(void)
+enum class SleepAttemptResult { PipelineBusy, NewActivity, Sleeping };
+
+static SleepAttemptResult cancel_sleep_preparation(void)
 {
+    s_power_sleep_gate.cancel_sleep_preparation();
+    // Capture keeps updating the history while sleep is being prepared. On a
+    // new sound, process its latest window even if its notification was already
+    // consumed while the sleep reservation prevented inference from starting.
+    xTaskNotifyGive(s_inference_task_handle);
+    return SleepAttemptResult::NewActivity;
+}
+
+static SleepAttemptResult try_enter_deep_sleep(void)
+{
+    if (!s_power_sleep_gate.try_prepare_sleep()) {
+        return SleepAttemptResult::PipelineBusy;
+    }
+
     uint64_t wake_mask = 1ULL << kSoundTriggerGpio;
 #if SENSOR_NODE_SECURE_CONNECTIVITY && SENSOR_NODE_RESET_BUTTON_DEEP_SLEEP_WAKE
     wake_mask |= 1ULL << SENSOR_NODE_RESET_BUTTON_GPIO;
@@ -344,7 +359,7 @@ static bool try_enter_deep_sleep(void)
     vTaskDelay(pdMS_TO_TICKS(100));
 
     if (sleep_was_interrupted()) {
-        return false;
+        return cancel_sleep_preparation();
     }
 
 #if SENSOR_NODE_SECURE_CONNECTIVITY && SENSOR_NODE_RESET_BUTTON_DEEP_SLEEP_WAKE
@@ -363,11 +378,11 @@ static bool try_enter_deep_sleep(void)
     vTaskDelay(pdMS_TO_TICKS(20));
 
     if (sleep_was_interrupted()) {
-        return false;
+        return cancel_sleep_preparation();
     }
 
     esp_deep_sleep_start();
-    return true;
+    return SleepAttemptResult::Sleeping;
 }
 
 static void power_monitor_task(void *argument)
@@ -419,9 +434,8 @@ static void power_monitor_task(void *argument)
         }
 
         if (output_high && reset_button_released &&
-            quiet_us >= (int64_t) kQuietTimeoutMs * 1000LL &&
-            !pipeline_is_busy()) {
-            if (!try_enter_deep_sleep()) {
+            quiet_us >= (int64_t) kQuietTimeoutMs * 1000LL) {
+            if (try_enter_deep_sleep() == SleepAttemptResult::NewActivity) {
                 last_activity_us = esp_timer_get_time();
                 last_status_us = last_activity_us;
             }
@@ -1074,7 +1088,16 @@ static void inference_task(void *arg)
 
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+        if (!s_power_sleep_gate.try_start_pipeline()) {
+            vTaskDelay(1);
+            continue;
+        }
+#endif
         if (!snapshot_latest_window()) {
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+            s_power_sleep_gate.finish_pipeline();
+#endif
             vTaskDelay(1);
             continue;
         }
@@ -1087,13 +1110,13 @@ static void inference_task(void *arg)
                 "Inference gated min_window_rms=%.6f input_rms=%.6f streak=0",
                 kMinimumWindowRms,
                 window_rms);
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+            s_power_sleep_gate.finish_pipeline();
+#endif
             vTaskDelay(1);
             continue;
         }
 
-#if SENSOR_NODE_LOW_POWER_TRIGGER
-        set_pipeline_busy(true);
-#endif
         ESP_ERROR_CHECK(run_inference_window(&result, &stats));
         bool score_above_threshold = result.output_score >= kTriggerThreshold;
         if (score_above_threshold) {
@@ -1120,7 +1143,7 @@ static void inference_task(void *arg)
 
         if (!score_above_threshold) {
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-            set_pipeline_busy(false);
+            s_power_sleep_gate.finish_pipeline();
 #endif
             vTaskDelay(1);
             continue;
@@ -1128,7 +1151,7 @@ static void inference_task(void *arg)
 
         if (s_positive_streak < kTriggerConsecutiveWindows) {
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-            set_pipeline_busy(false);
+            s_power_sleep_gate.finish_pipeline();
 #endif
             vTaskDelay(1);
             continue;
@@ -1147,7 +1170,7 @@ static void inference_task(void *arg)
         if (trigger_is_refractory) {
             ESP_LOGW(TAG, "Trigger suppressed by refractory window");
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-            set_pipeline_busy(false);
+            s_power_sleep_gate.finish_pipeline();
 #endif
             vTaskDelay(1);
             continue;
@@ -1182,7 +1205,7 @@ static void inference_task(void *arg)
             ESP_LOGE(TAG, "Failed to collect contiguous trigger interval");
             print_status("CLIP_SEND_FAILED");
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-            set_pipeline_busy(false);
+            s_power_sleep_gate.finish_pipeline();
 #endif
             vTaskDelay(1);
             continue;
@@ -1195,7 +1218,7 @@ static void inference_task(void *arg)
             print_status("CLIP_SEND_FAILED");
         }
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-        set_pipeline_busy(false);
+        s_power_sleep_gate.finish_pipeline();
 #endif
         vTaskDelay(1);
     }
