@@ -1,6 +1,7 @@
 #include "modules/receiver_connection/receiver_connection.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
@@ -90,8 +91,14 @@ static bool txt_copy(const mdns_result_t *result, const char *key, char *output,
     return false;
 }
 
-static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const char *address, uint16_t port)
+static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const char *address, uint16_t port, bool pairing)
 {
+    if (pairing) {
+        port = credentials->pairing_port;
+        if (port == 0) {
+            return NULL;
+        }
+    }
     psk_hint_key_t psk = {
         .key = credentials->psk,
         .key_size = sizeof(credentials->psk),
@@ -200,7 +207,10 @@ static esp_tls_t *connect_for_upload(
     char *error,
     size_t error_size)
 {
-    esp_tls_t *tls = connect_tls(credentials, credentials->last_address, credentials->port);
+    if (credentials->pairing_pending && receiver_connection_ping(credentials, error, error_size) != ESP_OK) {
+        return NULL;
+    }
+    esp_tls_t *tls = connect_tls(credentials, credentials->last_address, credentials->port, false);
     if (tls != NULL) {
         return tls;
     }
@@ -208,14 +218,14 @@ static esp_tls_t *connect_for_upload(
     if (receiver_connection_ping(credentials, error, error_size) != ESP_OK) {
         return NULL;
     }
-    return connect_tls(credentials, credentials->last_address, credentials->port);
+    return connect_tls(credentials, credentials->last_address, credentials->port, false);
 }
 
-static bool ping_address(const receiver_credentials_t *credentials, const char *address, uint16_t port)
+static bool ping_address(const receiver_credentials_t *credentials, const char *address, uint16_t port, bool pairing)
 {
     static const char request[] = "CMP1";
     char response[4];
-    esp_tls_t *tls = connect_tls(credentials, address, port);
+    esp_tls_t *tls = connect_tls(credentials, address, port, pairing);
     if (tls == NULL) {
         return false;
     }
@@ -236,7 +246,7 @@ static bool result_address(const mdns_result_t *result, char *address, size_t ad
     return false;
 }
 
-static esp_err_t discover_and_validate(receiver_credentials_t *credentials, char *error, size_t error_size)
+static esp_err_t discover_and_validate(receiver_credentials_t *credentials, char *error, size_t error_size, bool pairing)
 {
     mdns_result_t *results = NULL;
     esp_err_t result = mdns_query_ptr("_cry-monitor", "_tcp", 4000, 8, &results);
@@ -249,6 +259,8 @@ static esp_err_t discover_and_validate(receiver_credentials_t *credentials, char
     for (mdns_result_t *candidate = results; candidate != NULL; candidate = candidate->next) {
         char receiver_id[RECEIVER_UUID_MAX_LENGTH + 1] = {0};
         char address[RECEIVER_ADDRESS_MAX_LENGTH + 1] = {0};
+        char pairing_port_text[6] = {0};
+        uint16_t pairing_port = 0;
         if (!txt_equals(candidate, "security", "tls-psk-v1") ||
             !txt_equals(candidate, "protocol", "cm1") ||
             !txt_equals(candidate, "version", "1") ||
@@ -256,16 +268,29 @@ static esp_err_t discover_and_validate(receiver_credentials_t *credentials, char
             !result_address(candidate, address, sizeof(address)) || candidate->port == 0) {
             continue;
         }
+        if (txt_copy(candidate, "pairing_port", pairing_port_text, sizeof(pairing_port_text))) {
+            char *end = NULL;
+            unsigned long value = strtoul(pairing_port_text, &end, 10);
+            if (end != pairing_port_text && *end == '\0' && value > 0 && value <= UINT16_MAX) {
+                pairing_port = (uint16_t) value;
+            }
+        }
+        if (pairing && pairing_port == 0) {
+            continue;
+        }
         if (credentials->receiver_id[0] != '\0' && strcmp(credentials->receiver_id, receiver_id) != 0) {
             continue;
         }
         ESP_LOGI(TAG, "Validating receiver %s at %s:%u", receiver_id, address, candidate->port);
-        if (!ping_address(credentials, address, candidate->port)) {
+        receiver_credentials_t endpoint = *credentials;
+        endpoint.pairing_port = pairing_port;
+        if (!ping_address(&endpoint, address, candidate->port, pairing)) {
             continue;
         }
         snprintf(credentials->receiver_id, sizeof(credentials->receiver_id), "%s", receiver_id);
         snprintf(credentials->last_address, sizeof(credentials->last_address), "%s", address);
         credentials->port = candidate->port;
+        credentials->pairing_port = pairing_port;
         credentials->valid = true;
         result = ESP_OK;
         break;
@@ -291,10 +316,69 @@ static esp_err_t ensure_mdns(void)
     return result;
 }
 
+static esp_err_t finish_pairing(receiver_credentials_t *credentials, char *error, size_t error_size)
+{
+    // A lost enrollment response is recovered using the already durable device
+    // key. Never generate another key or fall back to sending audio with the code.
+    bool ready = ping_address(credentials, credentials->last_address, credentials->port, false);
+    if (!ready) {
+        ESP_RETURN_ON_ERROR(ensure_mdns(), TAG, "Failed to initialize mDNS");
+        ready = discover_and_validate(credentials, error, error_size, false) == ESP_OK;
+    }
+    if (!ready) {
+        receiver_credentials_t bootstrap = *credentials;
+        memcpy(bootstrap.identity, credentials->pairing_identity, sizeof(bootstrap.identity));
+        memcpy(bootstrap.psk, credentials->pairing_psk, sizeof(bootstrap.psk));
+        if (!ping_address(&bootstrap, bootstrap.last_address, bootstrap.port, true) &&
+            discover_and_validate(&bootstrap, error, error_size, true) != ESP_OK) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        memcpy(credentials->last_address, bootstrap.last_address, sizeof(credentials->last_address));
+        credentials->port = bootstrap.port;
+        credentials->pairing_port = bootstrap.pairing_port;
+        ESP_RETURN_ON_ERROR(receiver_credentials_save(credentials), TAG, "Failed to save enrollment retry state");
+        esp_tls_t *tls = connect_tls(&bootstrap, bootstrap.last_address, bootstrap.port, true);
+        if (tls == NULL) {
+            return ESP_FAIL;
+        }
+        uint8_t request[4U + RECEIVER_PSK_LENGTH + sizeof(credentials->identity) + RECEIVER_PSK_LENGTH] = {'C', 'M', 'E', '1'};
+        char response[4];
+        memcpy(request + 4U, bootstrap.psk, RECEIVER_PSK_LENGTH);
+        memcpy(request + 4U + RECEIVER_PSK_LENGTH, credentials->identity, sizeof(credentials->identity));
+        memcpy(request + 4U + RECEIVER_PSK_LENGTH + sizeof(credentials->identity), credentials->psk, RECEIVER_PSK_LENGTH);
+        bool sent = tls_write_all(tls, request, sizeof(request));
+        if (sent) {
+            // The independent-key handshake below confirms enrollment even when
+            // this response is lost during a reload or a network interruption.
+            tls_read_exact(tls, response, sizeof(response));
+        }
+        esp_tls_conn_destroy(tls);
+        memset(request, 0, sizeof(request));
+        memset(&bootstrap, 0, sizeof(bootstrap));
+        for (unsigned attempt = 0; attempt < 5U && !ready; ++attempt) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            ready = ping_address(credentials, credentials->last_address, credentials->port, false);
+        }
+    }
+    if (!ready) {
+        set_error(error, error_size, "Enrollment incomplete; saved credentials will be retried");
+        return ESP_FAIL;
+    }
+    credentials->pairing_pending = false;
+    memset(credentials->pairing_identity, 0, sizeof(credentials->pairing_identity));
+    memset(credentials->pairing_psk, 0, sizeof(credentials->pairing_psk));
+    ESP_RETURN_ON_ERROR(receiver_credentials_save(credentials), TAG, "Failed to confirm enrollment locally");
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}
+
 esp_err_t receiver_connection_validate(receiver_credentials_t *credentials, char *error, size_t error_size)
 {
     if (credentials == NULL || credentials->identity[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (credentials->valid) {
+        return receiver_connection_ping(credentials, error, error_size);
     }
     set_error(error, error_size, NULL);
     ESP_LOGI(TAG, "Discovering a receiver for identity %s", credentials->identity);
@@ -303,7 +387,10 @@ esp_err_t receiver_connection_validate(receiver_credentials_t *credentials, char
         set_error(error, error_size, "Failed to initialize mDNS discovery");
         return result;
     }
-    return discover_and_validate(credentials, error, error_size);
+    ESP_RETURN_ON_ERROR(discover_and_validate(credentials, error, error_size, true), TAG, "Enrollment receiver not found");
+    ESP_RETURN_ON_ERROR(receiver_credentials_begin_pairing(credentials), TAG, "Device key generation failed");
+    ESP_RETURN_ON_ERROR(receiver_credentials_save(credentials), TAG, "Device key must be durable before enrollment");
+    return finish_pairing(credentials, error, error_size);
 }
 
 esp_err_t receiver_connection_ping(receiver_credentials_t *credentials, char *error, size_t error_size)
@@ -313,12 +400,15 @@ esp_err_t receiver_connection_ping(receiver_credentials_t *credentials, char *er
         return ESP_ERR_INVALID_STATE;
     }
     set_error(error, error_size, NULL);
+    if (credentials->pairing_pending) {
+        return finish_pairing(credentials, error, error_size);
+    }
     if (credentials->last_address[0] != '\0' && credentials->port != 0 &&
-        ping_address(credentials, credentials->last_address, credentials->port)) {
+        ping_address(credentials, credentials->last_address, credentials->port, false)) {
         return ESP_OK;
     }
     ESP_RETURN_ON_ERROR(ensure_mdns(), TAG, "Failed to initialize mDNS");
-    esp_err_t result = discover_and_validate(credentials, error, error_size);
+    esp_err_t result = discover_and_validate(credentials, error, error_size, false);
     if (result == ESP_OK) {
         receiver_credentials_save(credentials);
     }

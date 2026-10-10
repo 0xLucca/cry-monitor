@@ -237,16 +237,18 @@ static void wifi_provisioning_connect_task(void *arg)
         provisioning->receiver_validation_active = true;
         wifi_provisioning_unlock(provisioning);
         wifi_provisioning_set_last_error(provisioning, "Discovering and securely validating the receiver...");
-        result = receiver_connection_validate(
-            &attempt->receiver_credentials,
-            validation_error,
-            sizeof(validation_error));
+        // The validated Wi-Fi connection must survive a power cut after the Pi
+        // consumes the code. Receiver validation saves its own retry credential.
+        result = wifi_credentials_save(&attempt->credentials);
+        if (result == ESP_OK) {
+            result = receiver_connection_validate(
+                &attempt->receiver_credentials,
+                validation_error,
+                sizeof(validation_error));
+        }
         wifi_provisioning_lock(provisioning);
         provisioning->receiver_validation_active = false;
         wifi_provisioning_unlock(provisioning);
-        if (result == ESP_OK) {
-            result = receiver_credentials_save(&attempt->receiver_credentials);
-        }
         if (result == ESP_OK) {
             wifi_provisioning_lock(provisioning);
             memcpy(
@@ -254,7 +256,6 @@ static void wifi_provisioning_connect_task(void *arg)
                 &attempt->receiver_credentials,
                 sizeof(provisioning->receiver_credentials));
             wifi_provisioning_unlock(provisioning);
-            result = wifi_credentials_save(&attempt->credentials);
         }
         if (result == ESP_OK) {
             wifi_provisioning_set_last_error(provisioning, NULL);
@@ -264,6 +265,13 @@ static void wifi_provisioning_connect_task(void *arg)
             free(attempt);
             vTaskDelete(NULL);
             return;
+        }
+
+        receiver_credentials_t saved_receiver = {0};
+        if (receiver_credentials_load(&saved_receiver) == ESP_OK && saved_receiver.valid) {
+            wifi_provisioning_lock(provisioning);
+            provisioning->receiver_credentials = saved_receiver;
+            wifi_provisioning_unlock(provisioning);
         }
 
         wifi_station_disconnect(&provisioning->station);
@@ -484,6 +492,10 @@ esp_err_t wifi_provisioning_submit_credentials(
     memcpy(&receiver_credentials, &provisioning->receiver_credentials, sizeof(receiver_credentials));
     wifi_provisioning_unlock(provisioning);
     if (pairing_code[0] != '\0') {
+        if (receiver_credentials.valid) {
+            wifi_provisioning_set_last_error(provisioning, "Existing receiver pairing is preserved; leave the code blank");
+            return ESP_ERR_INVALID_STATE;
+        }
         esp_err_t derive_result = receiver_credentials_derive(pairing_code, &receiver_credentials, NULL, 0);
         if (derive_result != ESP_OK) {
             wifi_provisioning_set_last_error(provisioning, "Pairing code must contain 26 valid Crockford Base32 characters");

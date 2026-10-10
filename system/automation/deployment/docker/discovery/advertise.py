@@ -58,6 +58,9 @@ def main() -> int:
 
     receiver_id = Path("/run/cry-monitor-secrets/receiver-id").read_text(encoding="utf-8").strip()
     port = int(os.environ.get("CRY_RECEIVER_PORT", "3333"))
+    pairing_port = int(os.environ.get("CRY_PAIRING_PORT", "3334"))
+    if not 0 < port <= 65535 or not 0 < pairing_port <= 65535 or port == pairing_port:
+        raise ValueError("Receiver and pairing ports must be distinct valid TCP ports")
     interface_override = os.environ.get("CRY_MDNS_INTERFACE", "").strip()
     addresses = suitable_addresses(interface_override)
     if not addresses:
@@ -81,6 +84,7 @@ def main() -> int:
             "security": "tls-psk-v1",
             "protocol": "cm1",
             "version": "1",
+            "pairing_port": str(pairing_port),
         },
         server=hostname,
     )

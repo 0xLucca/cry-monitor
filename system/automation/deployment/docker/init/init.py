@@ -13,6 +13,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+import pairing
+
 SECRET_DIR = Path("/state/secrets")
 CRY_DATA_DIR = Path("/state/cry-data")
 MOSQUITTO_DATA_DIR = Path("/state/mosquitto-data")
@@ -86,10 +88,18 @@ def create_pairing() -> tuple[str, str, bytes]:
     identity, psk = derive_pairing(raw)
     atomic_write(SECRET_DIR / "pairing.code", f"{code}\n", 0o600)
     atomic_write(SECRET_DIR / "clients.psk", f"{identity}:{psk.hex()}\n", 0o600)
+    gateway = SECRET_DIR / "gateway"
+    gateway.mkdir(mode=0o700, exist_ok=True)
+    pairing.atomic_write(gateway / "pairing.code", code + "\n")
+    pairing.save(gateway, {"version": 1, "bootstrap": {"identity": identity, "psk": psk.hex()}, "clients": {}})
     return code, identity, psk
 
 
 def ensure_pairing() -> None:
+    gateway = SECRET_DIR / "gateway"
+    if (gateway / "pairing.json").exists():
+        pairing.load(gateway)
+        return  # Consumed codes stay consumed across initializer/container restarts.
     code_path = SECRET_DIR / "pairing.code"
     psk_path = SECRET_DIR / "clients.psk"
     if not code_path.is_file():
@@ -156,9 +166,18 @@ def ensure_directories() -> None:
 
 
 def ensure_service_secrets() -> None:
+    gateway = SECRET_DIR / "gateway"
+    gateway.mkdir(exist_ok=True)
+    os.chmod(gateway, 0o700)
+    with pairing.locked(gateway):
+        if not (gateway / "pairing.json").exists():
+            # Existing ESP credentials remain permanent; never rotate their keys.
+            clients = dict(line.split(":", 1) for line in read_secret("clients.psk").splitlines())
+            pairing.save(gateway, {"version": 1, "bootstrap": None, "clients": clients})
+        else:
+            pairing.sync(gateway, pairing.load(gateway))
     # Preserve the canonical files and expose only each service's required copies.
     for service, names, uid in (
-        ("gateway", ("clients.psk",), 0),
         ("receiver", ("receiver-mqtt.username", "receiver-mqtt.password"), 10001),
         ("broker", ("mosquitto.passwd",), 1883),
         ("discovery", ("receiver-id",), 10002),
@@ -195,14 +214,15 @@ def read_secret(name: str) -> str:
 
 
 def print_summary() -> None:
-    pairing_line = read_secret("clients.psk")
-    identity = pairing_line.split(":", 1)[0]
+    state = pairing.load(SECRET_DIR / "gateway")
     print("Cry Monitor initialization complete.")
     print(f"Receiver ID: {read_secret('receiver-id')}")
-    print(f"ESP32 identity: {identity}")
+    print(f"Registered ESP32 credentials: {len(state['clients'])}")
+    print(f"Enrollment code active: {state['bootstrap'] is not None}")
     print(f"Home Assistant MQTT username: {read_secret('homeassistant-mqtt.username')}")
     print("Secrets were reused when already present; container restarts do not rotate them.")
-    print("Read pairing.code and homeassistant-mqtt.password locally when configuring devices.")
+    print("Read gateway/pairing.code for initial enrollment; issue a new code explicitly for another enrollment.")
+    print("Read homeassistant-mqtt.password locally when configuring Home Assistant.")
 
 
 def main() -> int:

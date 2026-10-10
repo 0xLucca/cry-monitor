@@ -6,6 +6,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "nvs.h"
 #include "psa/crypto.h"
 
@@ -185,7 +186,32 @@ static bool receiver_credentials_are_valid(const receiver_credentials_t *credent
     return credentials != NULL && credentials->valid &&
         strncmp(credentials->identity, "esp32-", 6) == 0 &&
         credentials->receiver_id[0] != '\0' && credentials->last_address[0] != '\0' &&
-        credentials->port != 0;
+        credentials->port != 0 &&
+        (!credentials->pairing_pending || (credentials->pairing_identity[0] != '\0' && credentials->pairing_port != 0));
+}
+
+esp_err_t receiver_credentials_begin_pairing(receiver_credentials_t *credentials)
+{
+    uint8_t input[(sizeof(IDENTITY_PREFIX) - 1U) + RECEIVER_PSK_LENGTH];
+    uint8_t digest[32];
+    size_t digest_length = 0;
+    if (!receiver_credentials_are_valid(credentials) || credentials->pairing_pending) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    memcpy(credentials->pairing_identity, credentials->identity, sizeof(credentials->identity));
+    memcpy(credentials->pairing_psk, credentials->psk, sizeof(credentials->psk));
+    // Wi-Fi is running here, providing the hardware RNG's entropy source.
+    esp_fill_random(credentials->psk, sizeof(credentials->psk));
+    memcpy(input, IDENTITY_PREFIX, sizeof(IDENTITY_PREFIX) - 1U);
+    memcpy(input + sizeof(IDENTITY_PREFIX) - 1U, credentials->psk, sizeof(credentials->psk));
+    ESP_RETURN_ON_FALSE(psa_hash_compute(PSA_ALG_SHA_256, input, sizeof(input), digest,
+        sizeof(digest), &digest_length) == PSA_SUCCESS && digest_length == sizeof(digest),
+        ESP_FAIL, TAG, "Device identity generation failed");
+    snprintf(credentials->identity, sizeof(credentials->identity),
+        "esp32-%02x%02x%02x%02x%02x%02x%02x%02x",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
+    credentials->pairing_pending = true;
+    return ESP_OK;
 }
 
 esp_err_t receiver_credentials_load(receiver_credentials_t *credentials)
@@ -204,6 +230,22 @@ esp_err_t receiver_credentials_load(receiver_credentials_t *credentials)
         return ESP_OK;
     }
     ESP_RETURN_ON_ERROR(ret, TAG, "Failed to open receiver credentials");
+
+    length = sizeof(*credentials);
+    ret = nvs_get_blob(handle, "record_v2", credentials, &length);
+    if (ret == ESP_OK) {
+        if (length != sizeof(*credentials) ||
+            memchr(credentials->identity, '\0', sizeof(credentials->identity)) == NULL ||
+            memchr(credentials->receiver_id, '\0', sizeof(credentials->receiver_id)) == NULL ||
+            memchr(credentials->last_address, '\0', sizeof(credentials->last_address)) == NULL ||
+            memchr(credentials->pairing_identity, '\0', sizeof(credentials->pairing_identity)) == NULL ||
+            !receiver_credentials_are_valid(credentials)) {
+            ret = ESP_ERR_INVALID_STATE;
+        }
+        goto cleanup;
+    }
+    ESP_GOTO_ON_FALSE(ret == ESP_ERR_NVS_NOT_FOUND, ret, cleanup, TAG, "Failed to read receiver record");
+    memset(credentials, 0, sizeof(*credentials));
 
     ret = nvs_get_u8(handle, "version", &version);
     if (ret == ESP_ERR_NVS_NOT_FOUND) {
@@ -246,17 +288,19 @@ esp_err_t receiver_credentials_save(const receiver_credentials_t *credentials)
 {
     nvs_handle_t handle = 0;
     esp_err_t ret = ESP_OK;
+    receiver_credentials_t existing = {0};
 
     if (!receiver_credentials_are_valid(credentials)) {
         return ESP_ERR_INVALID_ARG;
     }
+    ESP_RETURN_ON_ERROR(receiver_credentials_load(&existing), TAG, "Failed to check existing receiver state");
+    ESP_RETURN_ON_FALSE(!existing.valid || (strcmp(existing.identity, credentials->identity) == 0 &&
+        memcmp(existing.psk, credentials->psk, sizeof(existing.psk)) == 0),
+        ESP_ERR_INVALID_STATE, TAG, "Existing receiver credential cannot be replaced");
     ESP_RETURN_ON_ERROR(nvs_open(RECEIVER_NAMESPACE, NVS_READWRITE, &handle), TAG, "Failed to open receiver credentials for writing");
-    ESP_GOTO_ON_ERROR(nvs_set_u8(handle, "version", RECEIVER_VERSION), cleanup, TAG, "Failed to write receiver version");
-    ESP_GOTO_ON_ERROR(nvs_set_str(handle, "identity", credentials->identity), cleanup, TAG, "Failed to write identity");
-    ESP_GOTO_ON_ERROR(nvs_set_blob(handle, "psk", credentials->psk, sizeof(credentials->psk)), cleanup, TAG, "Failed to write PSK");
-    ESP_GOTO_ON_ERROR(nvs_set_str(handle, "receiver_id", credentials->receiver_id), cleanup, TAG, "Failed to write receiver ID");
-    ESP_GOTO_ON_ERROR(nvs_set_str(handle, "address", credentials->last_address), cleanup, TAG, "Failed to write receiver address");
-    ESP_GOTO_ON_ERROR(nvs_set_u16(handle, "port", credentials->port), cleanup, TAG, "Failed to write receiver port");
+    // One blob atomically binds the new key to its retry state before enrollment.
+    // Legacy NVS keys remain untouched and can still be read by older firmware.
+    ESP_GOTO_ON_ERROR(nvs_set_blob(handle, "record_v2", credentials, sizeof(*credentials)), cleanup, TAG, "Failed to write receiver record");
     ESP_GOTO_ON_ERROR(nvs_commit(handle), cleanup, TAG, "Failed to commit receiver credentials");
 
 cleanup:

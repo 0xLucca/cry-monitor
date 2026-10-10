@@ -113,8 +113,9 @@ services:
         condition: service_healthy
     ports:
       - "${CRY_RECEIVER_BIND_ADDRESS:-0.0.0.0}:${CRY_RECEIVER_PORT:-3333}:3333"
+      - "${CRY_RECEIVER_BIND_ADDRESS:-0.0.0.0}:${CRY_PAIRING_PORT:-3334}:3334"
     volumes:
-      - ${CRY_SECRETS_DIR:-./data/secrets}/gateway:/run/cry-monitor-secrets:ro
+      - ${CRY_SECRETS_DIR:-./data/secrets}/gateway:/run/cry-monitor-secrets
     networks: [ingestion]
     mem_limit: 64m
     memswap_limit: 64m
@@ -138,6 +139,7 @@ services:
         condition: service_started
     environment:
       CRY_RECEIVER_PORT: ${CRY_RECEIVER_PORT:-3333}
+      CRY_PAIRING_PORT: ${CRY_PAIRING_PORT:-3334}
       CRY_MDNS_INTERFACE: ${CRY_MDNS_INTERFACE:-}
     volumes:
       - ${CRY_SECRETS_DIR:-./data/secrets}/discovery:/run/cry-monitor-secrets:ro
