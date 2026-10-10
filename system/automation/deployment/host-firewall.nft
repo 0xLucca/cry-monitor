@@ -5,6 +5,7 @@ define lan_network = 192.0.2.0/24
 define receiver_port = 3333
 define pairing_port = 3334
 define homeassistant_port = 8443
+define homeassistant_target_port = 8443
 
 table inet cry_monitor {
     chain input {
@@ -28,6 +29,6 @@ table inet cry_monitor {
         iifname "docker0" accept
         iifname $lan_interface ip saddr $lan_network ct status dnat \
             ct original proto-dst { $receiver_port, $pairing_port, $homeassistant_port } \
-            tcp dport { 3333, 3334, 8443 } accept
+            tcp dport { 3333, 3334, $homeassistant_target_port } accept
     }
 }

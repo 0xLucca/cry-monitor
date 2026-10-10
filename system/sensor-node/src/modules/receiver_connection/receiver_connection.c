@@ -32,6 +32,11 @@ static const int RECEIVER_CIPHERSUITES[] = {
 
 static const uint8_t RECEIVER_CLIP_ACK[] = {'C', 'M', 'O', '2'};
 
+struct receiver_upload_session {
+    esp_tls_t *tls;
+    bool used;
+};
+
 typedef struct __attribute__((packed)) {
     char magic[4];
     uint32_t sample_rate;
@@ -482,6 +487,79 @@ esp_err_t receiver_connection_send_pcm2(
         return ESP_ERR_INVALID_ARG;
     }
 
+    receiver_upload_session_t *session = NULL;
+    esp_err_t result = receiver_connection_open_upload(credentials, &session, error, error_size);
+    if (result == ESP_OK) {
+        result = receiver_connection_send_pcm2_prepared(
+            session, sample_rate, channels, bits_per_sample, samples, sample_count,
+            pre_trigger_samples, trigger_score, trigger_threshold, inference_duration_us,
+            sequence, error, error_size);
+    }
+    receiver_connection_close_upload(&session);
+    return result;
+}
+
+esp_err_t receiver_connection_open_upload(
+    receiver_credentials_t *credentials,
+    receiver_upload_session_t **session,
+    char *error,
+    size_t error_size)
+{
+    if (credentials == NULL || !credentials->valid || session == NULL || *session != NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_tls_t *tls = connect_for_upload(credentials, error, error_size);
+    if (tls == NULL) {
+        set_error(error, error_size, "TLS connection to receiver failed");
+        return ESP_FAIL;
+    }
+    receiver_upload_session_t *opened = calloc(1, sizeof(*opened));
+    if (opened == NULL) {
+        esp_tls_conn_destroy(tls);
+        set_error(error, error_size, "Failed to allocate upload session");
+        return ESP_ERR_NO_MEM;
+    }
+    opened->tls = tls;
+    *session = opened;
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}
+
+void receiver_connection_close_upload(receiver_upload_session_t **session)
+{
+    if (session != NULL && *session != NULL) {
+        esp_tls_conn_destroy((*session)->tls);
+        free(*session);
+        *session = NULL;
+    }
+}
+
+esp_err_t receiver_connection_send_pcm2_prepared(
+    receiver_upload_session_t *session,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    const int16_t *samples,
+    size_t sample_count,
+    uint32_t pre_trigger_samples,
+    float trigger_score,
+    float trigger_threshold,
+    uint32_t inference_duration_us,
+    uint32_t sequence,
+    char *error,
+    size_t error_size)
+{
+    if (session == NULL || session->tls == NULL || samples == NULL || sample_count == 0 ||
+        sample_count > UINT32_MAX || pre_trigger_samples > sample_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (session->used) {
+        set_error(error, error_size, "Upload session already consumed");
+        return ESP_ERR_INVALID_STATE;
+    }
+    // The receiver consumes one clip per connection. Any partial write or lost
+    // acknowledgment requires a fresh connection with the same clip metadata.
+    session->used = true;
     pcm2_header_t header = {
         .magic = {'P', 'C', 'M', '2'},
         .sample_rate = sample_rate,
@@ -495,18 +573,12 @@ esp_err_t receiver_connection_send_pcm2(
         .sequence = sequence,
     };
 
-    esp_tls_t *tls = connect_for_upload(credentials, error, error_size);
-    if (tls == NULL) {
-        set_error(error, error_size, "TLS connection to receiver failed");
-        return ESP_FAIL;
-    }
-
+    esp_tls_t *tls = session->tls;
     uint8_t acknowledgement[sizeof(RECEIVER_CLIP_ACK)] = {};
     bool sent = tls_write_all(tls, &header, sizeof(header)) &&
         tls_write_all(tls, samples, sample_count * sizeof(*samples)) &&
         tls_read_exact(tls, acknowledgement, sizeof(acknowledgement)) &&
         memcmp(acknowledgement, RECEIVER_CLIP_ACK, sizeof(acknowledgement)) == 0;
-    esp_tls_conn_destroy(tls);
     if (!sent) {
         set_error(error, error_size, "TLS PCM upload failed");
         return ESP_FAIL;

@@ -299,6 +299,12 @@ static void wifi_provisioning_connect_task(void *arg)
 
 esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning)
 {
+    ESP_RETURN_ON_ERROR(wifi_provisioning_init_state(provisioning), TAG, "Failed to initialize local state");
+    return wifi_provisioning_start_services(provisioning);
+}
+
+esp_err_t wifi_provisioning_init_state(wifi_provisioning_t *provisioning)
+{
     if (provisioning == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -310,6 +316,14 @@ esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning)
         "Pairing derivation self-test failed");
     provisioning->mutex = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(provisioning->mutex != NULL, ESP_ERR_NO_MEM, TAG, "Failed to create provisioning mutex");
+    return ESP_OK;
+}
+
+esp_err_t wifi_provisioning_start_services(wifi_provisioning_t *provisioning)
+{
+    if (provisioning == NULL || provisioning->mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     ESP_RETURN_ON_ERROR(wifi_station_init(&provisioning->station), TAG, "Failed to initialize Wi-Fi station");
     ESP_RETURN_ON_ERROR(
         serial_control_start(&provisioning->serial_control, provisioning, wifi_provisioning_handle_serial_command),
@@ -318,7 +332,7 @@ esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning)
     return ESP_OK;
 }
 
-esp_err_t wifi_provisioning_prepare(
+esp_err_t wifi_provisioning_load_saved(
     wifi_provisioning_t *provisioning,
     bool *configured)
 {
@@ -350,7 +364,15 @@ esp_err_t wifi_provisioning_prepare(
     } else {
         wifi_provisioning_set_last_error(provisioning, "No saved Wi-Fi credentials; receiver pairing is preserved");
     }
-    ESP_RETURN_ON_ERROR(wifi_provisioning_enter_mode(provisioning), TAG, "Failed to enter provisioning mode");
+    return ESP_OK;
+}
+
+esp_err_t wifi_provisioning_prepare(wifi_provisioning_t *provisioning, bool *configured)
+{
+    ESP_RETURN_ON_ERROR(wifi_provisioning_load_saved(provisioning, configured), TAG, "Failed to load saved configuration");
+    if (!*configured) {
+        ESP_RETURN_ON_ERROR(wifi_provisioning_enter_mode(provisioning), TAG, "Failed to enter provisioning mode");
+    }
     return ESP_OK;
 }
 

@@ -17,6 +17,7 @@ typedef int esp_err_t;
 #define ESP_ERR_NOT_FOUND -7
 #define ESP_ERR_NVS_NOT_FOUND -8
 #define ESP_ERR_TIMEOUT -9
+#define ESP_ERR_NO_MEM -12
 #define ESP_LOGI(...) ((void) 0)
 #define ESP_LOGW(...) ((void) 0)
 #define ESP_LOGE(...) ((void) 0)
@@ -71,7 +72,7 @@ void esp_fill_random(void *, size_t);
 #define MALLOC_CAP_SPIRAM 4
 typedef struct { const uint8_t *key; size_t key_size; const char *hint; } psk_hint_key_t;
 typedef struct { int timeout_ms; psk_hint_key_t *psk_hint_key; const int *ciphersuites_list; int tls_version; } esp_tls_cfg_t;
-typedef struct { bool pairing; uint8_t response[4]; } esp_tls_t;
+typedef struct { bool pairing; bool pcm_upload; uint8_t response[4]; } esp_tls_t;
 typedef esp_tls_t mbedtls_ssl_context;
 esp_tls_t *esp_tls_init(void);
 int esp_tls_conn_new_sync(const char *, size_t, int, const esp_tls_cfg_t *, esp_tls_t *);

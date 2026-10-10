@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as temporary:
         header.write_text("/* Declarations supplied by receiver_pairing_test.h. */\n")
     executable = includes / "pairing-test"
     subprocess.run([
-        "cc", "-std=c11", "-I", str(includes), "-I", str(root / "src"),
+        "cc", "-std=c11", "-O2", "-I", str(includes), "-I", str(root / "src"),
         "-include", str(root / "tests/receiver_pairing_test.h"),
         str(root / "src/modules/receiver_credentials/receiver_credentials.c"),
         str(root / "src/modules/receiver_connection/receiver_connection.c"),

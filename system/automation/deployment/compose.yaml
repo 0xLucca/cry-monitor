@@ -149,6 +149,7 @@ services:
   homeassistant:
     image: ghcr.io/home-assistant/home-assistant:stable
     restart: unless-stopped
+    stop_grace_period: 60s
     depends_on:
       mosquitto:
         condition: service_healthy
@@ -162,6 +163,18 @@ services:
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import urllib.request;
+          assert urllib.request.urlopen('http://127.0.0.1:8123/', timeout=3).status == 200
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
 
   https-gateway:
     <<: *restricted

@@ -1,0 +1,7 @@
+# Explicit compatibility option: HTTP credentials and events are visible to LAN attackers.
+services:
+  homeassistant:
+    ports:
+      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_PORT:-8123}:8123"
+  https-gateway:
+    profiles: [https]

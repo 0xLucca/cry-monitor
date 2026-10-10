@@ -24,6 +24,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
@@ -145,6 +146,22 @@ static portMUX_TYPE s_sound_trigger_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_pending_sound_pulses = 0;
 static PowerSleepGate s_power_sleep_gate;
 static size_t s_trigger_pre_samples = 0;
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+struct UploadRequest {
+    uint32_t sequence;
+    model_runner_result_t result;
+};
+constexpr size_t kNetworkTaskStackBytes = 8192;
+constexpr EventBits_t kNetworkInitialized = BIT0;
+constexpr EventBits_t kClipReady = BIT1;
+constexpr EventBits_t kClipCancelled = BIT2;
+constexpr EventBits_t kUploadFinished = BIT3;
+constexpr EventBits_t kUploadSucceeded = BIT4;
+constexpr EventBits_t kUploadCycleBits =
+    kClipReady | kClipCancelled | kUploadFinished | kUploadSucceeded;
+static QueueHandle_t s_upload_requests = NULL;
+static EventGroupHandle_t s_upload_events = NULL;
+#endif
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
 static bool s_wifi_should_run = false;
 #endif
@@ -209,6 +226,12 @@ static void print_status(const char *status)
 }
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
+static void trace_stage(const char *stage, uint32_t sequence = 0)
+{
+    printf("TRACE:STAGE=%s SEQUENCE=%" PRIu32 " DEVICE_US=%" PRId64 "\n",
+           stage, sequence, esp_timer_get_time());
+}
+
 static bool pipeline_is_busy(void)
 {
     return s_power_sleep_gate.pipeline_is_busy();
@@ -736,6 +759,11 @@ static void capture_task(void *arg)
 
         slide_window_append(s_capture_read_buffer, samples_read);
         uint64_t captured_total = history_append(s_capture_read_buffer, samples_read);
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+        if (captured_total == samples_read) {
+            trace_stage("FIRST_AUDIO_READ");
+        }
+#endif
         s_samples_since_inference += samples_read;
 #if SENSOR_NODE_LOW_POWER_TRIGGER
         should_notify_inference =
@@ -843,6 +871,7 @@ static int connect_to_receiver(void)
 }
 #endif
 
+#if !(SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY)
 static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result_t *result)
 {
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
@@ -970,6 +999,87 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
 #endif
     return sent_successfully;
 }
+#else
+
+static bool connect_and_send_pending_clip(const UploadRequest &request)
+{
+    trace_stage("WIFI_CONNECT_BEGIN", request.sequence);
+    if (!start_wifi_for_upload() ||
+        !wait_for_wifi_connection(pdMS_TO_TICKS(kWifiDhcpTimeoutMs))) {
+        ESP_LOGE(TAG, "Trigger %lu failed to obtain a Wi-Fi address", (unsigned long) request.sequence);
+        return false;
+    }
+    trace_stage("WIFI_IP_READY", request.sequence);
+
+    for (int attempt = 1; attempt <= kTriggerConnectAttempts; ++attempt) {
+        if ((xEventGroupGetBits(s_upload_events) & kClipCancelled) != 0) {
+            return false;
+        }
+        char error[128] = {};
+        receiver_upload_session_t *session = NULL;
+        trace_stage("TLS_CONNECT_BEGIN", request.sequence);
+        esp_err_t result = receiver_connection_open_upload(
+            &s_receiver_credentials, &session, error, sizeof(error));
+        if (result == ESP_OK) {
+            trace_stage("TLS_READY", request.sequence);
+            // Capture owns the clip buffer until it signals readiness. Even
+            // slow connection attempts cannot delay the copy out of history.
+            EventBits_t bits = xEventGroupWaitBits(
+                s_upload_events, kClipReady | kClipCancelled,
+                pdFALSE, pdFALSE, pdMS_TO_TICKS(7000));
+            if ((bits & kClipCancelled) != 0 || (bits & kClipReady) == 0) {
+                receiver_connection_close_upload(&session);
+                ESP_LOGW(TAG, "Trigger %lu capture cancelled or timed out", (unsigned long) request.sequence);
+                return false;
+            }
+            trace_stage("UPLOAD_BEGIN", request.sequence);
+            result = receiver_connection_send_pcm2_prepared(
+                session, kSampleRateHz, kChannelCount, kBitsPerSample,
+                s_trigger_clip, kClipSampleCount, s_trigger_pre_samples,
+                request.result.output_score, kTriggerThreshold,
+                (uint32_t) request.result.duration_us, request.sequence,
+                error, sizeof(error));
+        }
+        receiver_connection_close_upload(&session);
+        if (result == ESP_OK) {
+            return true;
+        }
+        ESP_LOGW(TAG, "Trigger %lu upload attempt %d failed: %s",
+                 (unsigned long) request.sequence, attempt,
+                 error[0] == '\0' ? esp_err_to_name(result) : error);
+        vTaskDelay(pdMS_TO_TICKS(kTriggerConnectRetryDelayMs));
+    }
+    return false;
+}
+
+static void network_task(void *argument)
+{
+    (void) argument;
+    trace_stage("NETWORK_INIT_BEGIN");
+    rgb_led_init(kStatusLedGpio, 1);
+    ESP_ERROR_CHECK(wifi_provisioning_start_services(&s_wifi_provisioning));
+    ESP_ERROR_CHECK(provisioning_reset_button_start(&s_wifi_provisioning));
+    print_status("WIFI_RADIO_OFF");
+    trace_stage("NETWORK_INIT_READY");
+    xEventGroupSetBits(s_upload_events, kNetworkInitialized);
+
+    UploadRequest request = {};
+    while (true) {
+        if (xQueueReceive(s_upload_requests, &request, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const bool sent = connect_and_send_pending_clip(request);
+        // The inference task retains the sleep gate until this cleanup and
+        // completion signal, including every timeout and cancelled capture.
+        stop_wifi_after_upload();
+        trace_stage(sent ? "UPLOAD_DONE" : "UPLOAD_FAILED", request.sequence);
+        ESP_LOGI(TAG, "Network task stack remaining=%u bytes",
+                 (unsigned) uxTaskGetStackHighWaterMark(NULL));
+        xEventGroupSetBits(s_upload_events,
+                          kUploadFinished | (sent ? kUploadSucceeded : 0));
+    }
+}
+#endif
 
 static float compute_pcm_rms(const int16_t *samples, size_t sample_count)
 {
@@ -1087,6 +1197,9 @@ static void inference_task(void *arg)
         kServerPort);
 #endif
     print_status("LISTENING");
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+    trace_stage("INFERENCE_READY");
+#endif
 
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -1183,6 +1296,19 @@ static void inference_task(void *arg)
         s_positive_streak = 0;
         print_status("TRIGGERED");
 #if SENSOR_NODE_LOW_POWER_TRIGGER
+        trace_stage("TRIGGER_VALID", s_trigger_sequence);
+#endif
+#if SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY
+        const UploadRequest request = {s_trigger_sequence, result};
+        xEventGroupClearBits(s_upload_events, kUploadCycleBits);
+        if (xQueueSend(s_upload_requests, &request, 0) != pdTRUE) {
+            ESP_LOGE(TAG, "Upload queue unexpectedly busy");
+            print_status("CLIP_SEND_FAILED");
+            s_power_sleep_gate.finish_pipeline();
+            continue;
+        }
+#endif
+#if SENSOR_NODE_LOW_POWER_TRIGGER
         const size_t available_pre_samples =
             s_processing_window_end_sample < kPreTriggerSamples
                 ? (size_t) s_processing_window_end_sample
@@ -1203,7 +1329,23 @@ static void inference_task(void *arg)
             (unsigned) kPreTriggerSamples,
             (unsigned) kPostTriggerSamples);
 #endif
-        if (!capture_trigger_interval(s_processing_window_end_sample)) {
+        const bool clip_captured = capture_trigger_interval(s_processing_window_end_sample);
+#if SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY
+        if (clip_captured) {
+            printf("TRACE:STAGE=CLIP_READY SEQUENCE=%" PRIu32
+                   " DEVICE_US=%" PRId64 " CAPTURE_START_SAMPLE=%" PRIu64 "\n",
+                   s_trigger_sequence, esp_timer_get_time(),
+                   s_processing_window_end_sample - s_trigger_pre_samples);
+        } else {
+            ESP_LOGE(TAG, "Failed to collect contiguous trigger interval");
+            trace_stage("CLIP_CANCELLED", s_trigger_sequence);
+        }
+        xEventGroupSetBits(s_upload_events, clip_captured ? kClipReady : kClipCancelled);
+        const EventBits_t completion = xEventGroupWaitBits(
+            s_upload_events, kUploadFinished, pdFALSE, pdTRUE, portMAX_DELAY);
+        const bool sent = (completion & kUploadSucceeded) != 0;
+#else
+        if (!clip_captured) {
             ESP_LOGE(TAG, "Failed to collect contiguous trigger interval");
             print_status("CLIP_SEND_FAILED");
 #if SENSOR_NODE_LOW_POWER_TRIGGER
@@ -1212,7 +1354,9 @@ static void inference_task(void *arg)
             vTaskDelay(1);
             continue;
         }
-        if (transmit_triggered_clip(s_trigger_sequence, &result)) {
+        const bool sent = transmit_triggered_clip(s_trigger_sequence, &result);
+#endif
+        if (sent) {
             ESP_LOGI(TAG, "Trigger clip %lu sent successfully", (unsigned long) s_trigger_sequence);
             print_status("CLIP_SENT");
         } else {
@@ -1239,12 +1383,57 @@ extern "C" void app_main(void)
     bool configured = false;
     esp_err_t nvs_result = nvs_flash_init();
     ESP_ERROR_CHECK(nvs_result);
+#endif
 
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+    setvbuf(stdout, NULL, _IONBF, 0);
+    ESP_ERROR_CHECK(configure_sound_trigger());
+    print_low_power_boot_reason();
+
+    // The first model window contains silence until real microphone samples
+    // arrive. Initialize it before starting the producer task.
+    s_window_filled = kInferenceWindowSamples;
+    ESP_ERROR_CHECK(allocate_runtime_buffers());
+
+    // Keep reading I2S while provisioning, the Wi-Fi driver, and the model
+    // initialize. Inference and upload tasks only start after valid saved
+    // credentials have been loaded below. During setup, only this bounded RAM
+    // capture ring runs; no inference or audio upload is started.
+    ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
+    trace_stage("AUDIO_CAPTURE_ENABLED");
+    ESP_ERROR_CHECK(
+        xTaskCreatePinnedToCore(
+            capture_task,
+            "audio_capture",
+            kCaptureTaskStackBytes,
+            NULL,
+            // WPA3 authentication runs in the Wi-Fi task at priority 23 on
+            // this core. Drain I2S above it to avoid losing DMA buffers while
+            // connecting. This task blocks on I2S between bounded copies.
+            configMAX_PRIORITIES - 1,
+            NULL,
+            0) == pdPASS
+            ? ESP_OK
+            : ESP_FAIL);
+#endif
+
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+    ESP_ERROR_CHECK(wifi_provisioning_init_state(&s_wifi_provisioning));
+    ESP_ERROR_CHECK(wifi_provisioning_load_saved(&s_wifi_provisioning, &configured));
+#else
     rgb_led_init(kStatusLedGpio, 1);
     ESP_ERROR_CHECK(wifi_provisioning_init(&s_wifi_provisioning));
     ESP_ERROR_CHECK(provisioning_reset_button_start(&s_wifi_provisioning));
     ESP_ERROR_CHECK(wifi_provisioning_prepare(&s_wifi_provisioning, &configured));
+#endif
     if (!configured) {
+#if SENSOR_NODE_LOW_POWER_TRIGGER
+        rgb_led_init(kStatusLedGpio, 1);
+        ESP_ERROR_CHECK(wifi_provisioning_start_services(&s_wifi_provisioning));
+        ESP_ERROR_CHECK(provisioning_reset_button_start(&s_wifi_provisioning));
+        ESP_ERROR_CHECK(wifi_provisioning_prepare(&s_wifi_provisioning, &configured));
+#endif
         print_status("PROVISIONING");
         ESP_LOGI(TAG, "Waiting for Wi-Fi credentials and receiver pairing in the setup portal");
         while (true) {
@@ -1255,7 +1444,9 @@ extern "C" void app_main(void)
         &s_wifi_provisioning,
         &s_receiver_credentials));
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-    print_status("WIFI_RADIO_OFF");
+    s_upload_requests = xQueueCreate(1, sizeof(UploadRequest));
+    s_upload_events = xEventGroupCreate();
+    ESP_ERROR_CHECK(s_upload_requests != NULL && s_upload_events != NULL ? ESP_OK : ESP_ERR_NO_MEM);
 #else
     ESP_ERROR_CHECK(wifi_provisioning_connect_saved(&s_wifi_provisioning));
     ESP_ERROR_CHECK(
@@ -1267,39 +1458,15 @@ extern "C" void app_main(void)
 #endif
 
 #if SENSOR_NODE_LOW_POWER_TRIGGER
-    setvbuf(stdout, NULL, _IONBF, 0);
-    ESP_ERROR_CHECK(configure_sound_trigger());
-    print_low_power_boot_reason();
-
-    // A newly awakened device has no audio from before wake-up. Treat the
-    // missing part of the first one-second model window as leading silence so
-    // inference can begin after the first 250 ms hop instead of waiting for a
-    // completely filled window.
-    s_window_filled = kInferenceWindowSamples;
-#endif
-
-    ESP_ERROR_CHECK(allocate_runtime_buffers());
-#if SENSOR_NODE_LOW_POWER_TRIGGER
-    // Start microphone capture before initializing the model and Wi-Fi stack.
-    // This preserves audio arriving during their startup latency.
-    ESP_ERROR_CHECK(audio_capture_init(&s_capture, &capture_config));
-    ESP_ERROR_CHECK(
-        xTaskCreatePinnedToCore(
-            capture_task,
-            "audio_capture",
-            kCaptureTaskStackBytes,
-            NULL,
-            tskIDLE_PRIORITY + 2,
-            NULL,
-            0) == pdPASS
-            ? ESP_OK
-            : ESP_FAIL);
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
     ESP_ERROR_CHECK(nvs_flash_init());
     init_wifi();
 #endif
+    trace_stage("MODEL_INIT_BEGIN");
     ESP_ERROR_CHECK(model_runner_init());
+    trace_stage("MODEL_READY");
 #else
+    ESP_ERROR_CHECK(allocate_runtime_buffers());
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
     ESP_ERROR_CHECK(nvs_flash_init());
     init_wifi();
@@ -1330,6 +1497,17 @@ extern "C" void app_main(void)
             ? ESP_OK
             : ESP_FAIL);
 #if SENSOR_NODE_LOW_POWER_TRIGGER
+#if SENSOR_NODE_SECURE_CONNECTIVITY
+    ESP_ERROR_CHECK(
+        xTaskCreatePinnedToCore(network_task, "audio_network",
+                               kNetworkTaskStackBytes, NULL,
+                               tskIDLE_PRIORITY + 1, NULL, 0) == pdPASS
+            ? ESP_OK : ESP_FAIL);
+    // Capture and inference already run. Keep the power monitor from entering
+    // sleep while services are being initialized, even on a quiet boot.
+    xEventGroupWaitBits(s_upload_events, kNetworkInitialized,
+                       pdFALSE, pdTRUE, portMAX_DELAY);
+#endif
     ESP_ERROR_CHECK(
         xTaskCreatePinnedToCore(
             power_monitor_task,

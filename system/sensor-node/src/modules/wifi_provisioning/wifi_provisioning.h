@@ -52,6 +52,11 @@ typedef struct wifi_provisioning {
 } wifi_provisioning_t;
 
 esp_err_t wifi_provisioning_init(wifi_provisioning_t *provisioning);
+// Split local configuration from services so microphone inference can start
+// before the Wi-Fi driver. Calls must be ordered by the startup coordinator.
+esp_err_t wifi_provisioning_init_state(wifi_provisioning_t *provisioning);
+esp_err_t wifi_provisioning_start_services(wifi_provisioning_t *provisioning);
+esp_err_t wifi_provisioning_load_saved(wifi_provisioning_t *provisioning, bool *configured);
 esp_err_t wifi_provisioning_prepare(
     wifi_provisioning_t *provisioning,
     bool *configured);
