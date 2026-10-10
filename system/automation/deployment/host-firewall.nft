@@ -1,0 +1,32 @@
+# Review interface, subnet, and published ports before applying on the Pi.
+# This independent table preserves Docker's own rules. The Pi is not a router.
+define lan_interface = "wlan0"
+define lan_network = 192.0.2.0/24
+define receiver_port = 3333
+define homeassistant_port = 8443
+
+table inet cry_monitor {
+    chain input {
+        type filter hook input priority -10; policy drop;
+        ct state invalid drop
+        iifname "lo" accept
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        udp dport 68 accept
+        iifname $lan_interface ip saddr $lan_network tcp dport 22 accept
+        iifname $lan_interface ip6 saddr fe80::/10 tcp dport 22 accept
+        iifname $lan_interface ip saddr $lan_network udp dport 5353 accept
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy drop;
+        ct state invalid drop
+        ct state established,related accept
+        iifname "br-*" accept
+        iifname "docker0" accept
+        iifname $lan_interface ip saddr $lan_network ct status dnat \
+            ct original proto-dst { $receiver_port, $homeassistant_port } \
+            tcp dport { 3333, 8443 } accept
+    }
+}

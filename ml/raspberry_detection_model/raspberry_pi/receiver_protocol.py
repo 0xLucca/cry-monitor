@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import struct
+import time
 from typing import Any
 
 SOURCE_SAMPLE_RATE = 16_000
@@ -17,26 +19,35 @@ CONNECTIVITY_RESPONSE = b"CMO1"
 CLIP_RECEIVED_RESPONSE = b"CMO2"
 
 
-def receive_exact(connection: socket.socket, length: int) -> bytes:
+def receive_exact(connection: socket.socket, length: int, deadline: float | None = None) -> bytes:
     payload = bytearray()
-    while len(payload) < length:
-        chunk = connection.recv(length - len(payload))
-        if not chunk:
-            raise RuntimeError(
-                f"Connection closed after {len(payload)} of {length} bytes"
-            )
-        payload.extend(chunk)
+    original_timeout = connection.gettimeout() if deadline is not None else None
+    try:
+        while len(payload) < length:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Clip receive deadline exceeded")
+                connection.settimeout(min(original_timeout, remaining) if original_timeout is not None else remaining)
+            chunk = connection.recv(length - len(payload))
+            if not chunk:
+                raise RuntimeError(f"Connection closed after {len(payload)} of {length} bytes")
+            payload.extend(chunk)
+    finally:
+        if deadline is not None:
+            connection.settimeout(original_timeout)
     return bytes(payload)
 
 
 def receive_clip(
     connection: socket.socket,
     magic: bytes | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     if magic is None:
-        magic = receive_exact(connection, 4)
+        magic = receive_exact(connection, 4, deadline)
     if magic == b"PCM1":
-        header = magic + receive_exact(connection, PCM1_HEADER_SIZE - 4)
+        header = magic + receive_exact(connection, PCM1_HEADER_SIZE - 4, deadline)
         (
             _,
             sample_rate,
@@ -52,7 +63,7 @@ def receive_clip(
             "sample_count": sample_count,
         }
     elif magic == b"PCM2":
-        header = magic + receive_exact(connection, PCM2_HEADER_SIZE - 4)
+        header = magic + receive_exact(connection, PCM2_HEADER_SIZE - 4, deadline)
         (
             _,
             sample_rate,
@@ -90,8 +101,13 @@ def receive_clip(
         raise RuntimeError(f"Expected PCM16 audio, received {bits_per_sample} bits")
     if sample_count <= 0 or sample_count > sample_rate * MAX_CLIP_SECONDS:
         raise RuntimeError(f"Invalid sample count: {sample_count}")
+    if magic == b"PCM2":
+        if pre_trigger_samples > sample_count:
+            raise RuntimeError("Pre-trigger count exceeds clip length")
+        if any(not math.isfinite(value) or not 0 <= value <= 1 for value in (esp32_trigger_score, esp32_trigger_threshold)):
+            raise RuntimeError("Trigger score and threshold must be finite probabilities")
 
     payload_size = sample_count * channels * (bits_per_sample // 8)
-    payload = receive_exact(connection, payload_size)
+    payload = receive_exact(connection, payload_size, deadline)
     metadata["duration_seconds"] = sample_count / sample_rate
     return metadata, payload

@@ -1,5 +1,16 @@
 name: cry-monitor
 
+x-restricted: &restricted
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp:size=64m]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   init:
     build:
@@ -13,6 +24,7 @@ services:
       - ${MOSQUITTO_DATA_DIR:-./data/mosquitto}:/state/mosquitto-data
 
   mosquitto:
+    <<: *restricted
     build:
       context: ../../..
       dockerfile: system/automation/deployment/docker/mosquitto/Dockerfile
@@ -23,23 +35,23 @@ services:
     expose:
       - "1883"
     volumes:
-      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+      - ${CRY_SECRETS_DIR:-./data/secrets}/broker:/run/cry-monitor-secrets:ro
       - ${MOSQUITTO_DATA_DIR:-./data/mosquitto}:/mosquitto/data
+    networks: [publication, automation]
+    mem_limit: 128m
+    pids_limit: 64
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          mosquitto_pub -h 127.0.0.1 -p 1883
-          -u "$$(cat /run/cry-monitor-secrets/receiver-mqtt.username)"
-          -P "$$(cat /run/cry-monitor-secrets/receiver-mqtt.password)"
-          -t 'nursery/v1/system/healthcheck/availability'
-          -m online >/dev/null 2>&1
+          nc -z 127.0.0.1 1883
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 10s
 
   receiver:
+    <<: *restricted
     build:
       context: ../../..
       dockerfile: system/automation/deployment/docker/receiver/Dockerfile
@@ -58,12 +70,20 @@ services:
       CRY_ROOM_ID: ${CRY_ROOM_ID:-nursery}
       CRY_SENSOR_NODE: ${CRY_SENSOR_NODE:-nursery-esp32-01}
       CRY_PROCESSING_NODE: ${CRY_PROCESSING_NODE:-raspberry-pi-01}
-      CRY_SAVE_AUDIO: ${CRY_SAVE_AUDIO:-true}
       CRY_MQTT_USERNAME_FILE: /run/cry-monitor-secrets/receiver-mqtt.username
       CRY_MQTT_PASSWORD_FILE: /run/cry-monitor-secrets/receiver-mqtt.password
     volumes:
-      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
+      - ${CRY_SECRETS_DIR:-./data/secrets}/receiver:/run/cry-monitor-secrets:ro
       - ${CRY_DATA_DIR:-./data/cry-monitor}:/var/lib/cry-monitor
+    networks:
+      ingestion:
+        aliases: [receiver-ingest]
+      publication: {}
+    mem_limit: ${CRY_RECEIVER_MEMORY_LIMIT:-768m}
+    memswap_limit: ${CRY_RECEIVER_MEMORY_LIMIT:-768m}
+    ulimits:
+      core: 0
+    pids_limit: 128
     healthcheck:
       test:
         - CMD
@@ -71,7 +91,7 @@ services:
         - -c
         - >-
           import socket;
-          connection = socket.create_connection(('127.0.0.1', 3333), timeout=3);
+          connection = socket.create_connection(('receiver-ingest', 3333), timeout=3);
           connection.sendall(b'CMP1');
           assert connection.recv(4) == b'CMO1';
           connection.close()
@@ -81,6 +101,7 @@ services:
       start_period: 60s
 
   tls-gateway:
+    <<: *restricted
     build:
       context: ../../..
       dockerfile: system/automation/deployment/docker/tls-gateway/Dockerfile
@@ -93,17 +114,20 @@ services:
     ports:
       - "${CRY_RECEIVER_BIND_ADDRESS:-0.0.0.0}:${CRY_RECEIVER_PORT:-3333}:3333"
     volumes:
-      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
-    read_only: true
+      - ${CRY_SECRETS_DIR:-./data/secrets}/gateway:/run/cry-monitor-secrets:ro
+    networks: [ingestion]
+    mem_limit: 64m
+    memswap_limit: 64m
+    pids_limit: 64
+    ulimits:
+      core: 0
+      nofile: {soft: 128, hard: 128}
     tmpfs:
       - /tmp
       - /var/run/stunnel
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
 
   discovery:
+    <<: *restricted
     build:
       context: ../../..
       dockerfile: system/automation/deployment/docker/discovery/Dockerfile
@@ -116,14 +140,9 @@ services:
       CRY_RECEIVER_PORT: ${CRY_RECEIVER_PORT:-3333}
       CRY_MDNS_INTERFACE: ${CRY_MDNS_INTERFACE:-}
     volumes:
-      - ${CRY_SECRETS_DIR:-./data/secrets}:/run/cry-monitor-secrets:ro
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+      - ${CRY_SECRETS_DIR:-./data/secrets}/discovery:/run/cry-monitor-secrets:ro
+    mem_limit: 64m
+    pids_limit: 32
 
   homeassistant:
     image: ghcr.io/home-assistant/home-assistant:stable
@@ -131,14 +150,42 @@ services:
     depends_on:
       mosquitto:
         condition: service_healthy
-    ports:
-      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_PORT:-8123}:8123"
+    networks: [automation, web]
+    mem_limit: ${HOME_ASSISTANT_MEMORY_LIMIT:-1g}
+    pids_limit: 256
     environment:
       TZ: ${TZ:-UTC}
     volumes:
       - ${HOME_ASSISTANT_CONFIG_DIR:-./data/homeassistant}:/config
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  https-gateway:
+    <<: *restricted
+    build:
+      context: ../../..
+      dockerfile: system/automation/deployment/docker/tls-gateway/Dockerfile
+    command: [stunnel, /etc/stunnel/homeassistant.conf]
+    restart: unless-stopped
+    depends_on:
+      homeassistant:
+        condition: service_started
+    ports:
+      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ${HOME_ASSISTANT_TLS_DIR:-./data/homeassistant-tls}:/run/homeassistant-tls:ro
+    networks: [web]
+    tmpfs: [/tmp:size=16m, /var/run/stunnel]
+    mem_limit: 64m
+    pids_limit: 64
+    ulimits:
+      nofile: {soft: 256, hard: 256}
 
 networks:
-  default:
-    name: cry-monitor-local
-    driver: bridge
+  ingestion: {}
+  publication:
+    internal: true
+  automation:
+    internal: true
+  web: {}

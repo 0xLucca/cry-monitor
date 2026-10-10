@@ -3,13 +3,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
 import sqlite3
 import threading
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,19 +36,6 @@ def json_text(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
-def file_sha256(path: str | None) -> str | None:
-    if not path:
-        return None
-    source = Path(path)
-    if not source.is_file():
-        return None
-    digest = hashlib.sha256()
-    with source.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 class EventStore:
     """SQLite-backed event lifecycle and transactional MQTT outbox."""
 
@@ -77,6 +62,7 @@ class EventStore:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._create_schema()
+        self._migrate_clip_metadata()
         self.expire_events(utc_now())
 
     def _create_schema(self) -> None:
@@ -96,24 +82,16 @@ class EventStore:
                     probable_type TEXT,
                     type_confidence REAL,
                     type_accepted INTEGER,
+                    type_candidate TEXT,
+                    detector_score REAL,
+                    detector_threshold REAL,
+                    detector_model_version TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS clips (
-                    clip_id TEXT PRIMARY KEY,
-                    event_id TEXT REFERENCES events(event_id),
-                    received_at TEXT NOT NULL,
-                    sequence INTEGER,
-                    audio_path TEXT,
-                    audio_sha256 TEXT,
-                    duration_s REAL NOT NULL,
-                    esp32_score REAL,
-                    detector_score REAL NOT NULL,
-                    detector_threshold REAL NOT NULL,
-                    cry_detected INTEGER NOT NULL,
-                    type_result_json TEXT,
-                    inference_record_json TEXT NOT NULL
+                    clip_id TEXT PRIMARY KEY
                 );
 
                 CREATE TABLE IF NOT EXISTS event_transitions (
@@ -153,6 +131,55 @@ class EventStore:
                 """
             )
 
+    def _migrate_clip_metadata(self) -> None:
+        """Replace legacy per-clip diagnostics with episode summaries and IDs."""
+        columns = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(clips)")
+        }
+        if "inference_record_json" not in columns:
+            return
+        with self._connection:
+            self._connection.execute("BEGIN")
+            for name, kind in (
+                ("type_candidate", "TEXT"),
+                ("detector_score", "REAL"),
+                ("detector_threshold", "REAL"),
+                ("detector_model_version", "TEXT"),
+            ):
+                self._connection.execute(f"ALTER TABLE events ADD COLUMN {name} {kind}")
+            self._connection.execute(
+                "CREATE INDEX idx_legacy_clips_event_received ON clips(event_id, received_at)"
+            )
+            for event in self._connection.execute("SELECT event_id FROM events").fetchall():
+                latest = self._connection.execute(
+                    "SELECT * FROM clips WHERE event_id=? "
+                    "ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    (event["event_id"],),
+                ).fetchone()
+                initial = self._connection.execute(
+                    "SELECT type_result_json FROM clips WHERE event_id=? "
+                    "ORDER BY received_at, rowid LIMIT 1",
+                    (event["event_id"],),
+                ).fetchone()
+                if latest is None:
+                    continue
+                inference = json.loads(latest["inference_record_json"])
+                type_result = json.loads(initial["type_result_json"]) if initial else None
+                model = inference.get("model_path")
+                self._connection.execute(
+                    "UPDATE events SET type_candidate=?, detector_score=?, "
+                    "detector_threshold=?, detector_model_version=? WHERE event_id=?",
+                    (
+                        type_result.get("candidate_label") if type_result else None,
+                        latest["detector_score"], latest["detector_threshold"],
+                        Path(model).stem if model else None, event["event_id"],
+                    ),
+                )
+            self._connection.execute("CREATE TABLE clip_receipts (clip_id TEXT PRIMARY KEY)")
+            self._connection.execute("INSERT INTO clip_receipts SELECT clip_id FROM clips")
+            self._connection.execute("DROP TABLE clips")
+            self._connection.execute("ALTER TABLE clip_receipts RENAME TO clips")
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
@@ -178,13 +205,15 @@ class EventStore:
             return self._open_event() is None
 
     def handle_inference(self, record: dict[str, Any]) -> dict[str, Any] | None:
-        """Persist one inference and return its event transition, if any."""
+        """Persist an episode update and a retry receipt, never the full inference."""
         received_at = parse_timestamp(record["received_at_utc"])
         detector = record["raspberry_detector"]
         is_cry = bool(detector["cry_detected"])
-        clip_id = f"clip-{uuid.uuid4()}"
+        clip_id = record.get("clip_id") or f"clip-{uuid.uuid4()}"
 
         with self._lock, self._connection:
+            if self.has_clip(clip_id):
+                return None
             self._expire_locked(received_at)
             event = self._open_event() if is_cry else None
             event_id: str | None = None
@@ -201,9 +230,9 @@ class EventStore:
                     INSERT INTO events (
                         event_id, state, revision, started_at, confirmed_at,
                         last_confirmation_at, clip_count, maximum_detector_score,
-                        probable_type, type_confidence, type_accepted,
+                        probable_type, type_confidence, type_accepted, type_candidate,
                         created_at, updated_at
-                    ) VALUES (?, 'confirmed', 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, 'confirmed', 1, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         event_id,
@@ -238,33 +267,17 @@ class EventStore:
                 previous_state = str(event["state"])
                 transition_state = "active"
 
-            esp32 = record["esp32"]
-            self._connection.execute(
-                """
-                INSERT INTO clips (
-                    clip_id, event_id, received_at, sequence, audio_path,
-                    audio_sha256, duration_s, esp32_score, detector_score,
-                    detector_threshold, cry_detected, type_result_json,
-                    inference_record_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clip_id,
-                    event_id,
-                    received_at.isoformat(),
-                    esp32.get("sequence"),
-                    record.get("wav_path"),
-                    file_sha256(record.get("wav_path")),
-                    float(esp32["duration_seconds"]),
-                    esp32.get("esp32_trigger_score"),
-                    float(detector["score"]),
-                    float(detector["threshold"]),
-                    int(is_cry),
-                    json_text(record.get("cry_type_classifier")),
-                    json_text(record),
-                ),
-            )
+            self._connection.execute("INSERT INTO clips (clip_id) VALUES (?)", (clip_id,))
             if event_id is not None and transition_state is not None:
+                model = record.get("model_path")
+                self._connection.execute(
+                    "UPDATE events SET detector_score=?, detector_threshold=?, "
+                    "detector_model_version=? WHERE event_id=?",
+                    (
+                        float(detector["score"]), float(detector["threshold"]),
+                        Path(model).stem if model else None, event_id,
+                    ),
+                )
                 transition = self._publish_transition_locked(
                     event_id,
                     previous_state=previous_state,
@@ -309,13 +322,14 @@ class EventStore:
         return f"cry-{received_at.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
     @staticmethod
-    def _type_fields(result: dict[str, Any] | None) -> tuple[Any, Any, Any]:
+    def _type_fields(result: dict[str, Any] | None) -> tuple[Any, Any, Any, Any]:
         if result is None:
-            return (None, None, None)
+            return (None, None, None, None)
         return (
             str(result.get("label", "unknown")),
             float(result.get("confidence", 0.0)),
             int(bool(result.get("accepted", False))),
+            result.get("candidate_label"),
         )
 
     def _event_payload(self, event_id: str) -> dict[str, Any]:
@@ -330,34 +344,9 @@ class EventStore:
             else parse_timestamp(str(event["last_confirmation_at"]))
         )
         duration = duration_end - parse_timestamp(str(event["started_at"]))
-        clip = self._connection.execute(
-            """
-            SELECT detector_score, detector_threshold, type_result_json,
-                   inference_record_json FROM clips WHERE event_id=?
-            ORDER BY received_at DESC LIMIT 1
-            """,
-            (event_id,),
-        ).fetchone()
-        initial_clip = self._connection.execute(
-            """
-            SELECT type_result_json FROM clips WHERE event_id=?
-            ORDER BY received_at ASC, rowid ASC LIMIT 1
-            """,
-            (event_id,),
-        ).fetchone()
-        type_result = (
-            json.loads(initial_clip["type_result_json"])
-            if initial_clip
-            else None
-        )
-        inference = json.loads(clip["inference_record_json"]) if clip else {}
-        detector = inference.get("raspberry_detector", {})
-        model_path = inference.get("model_path")
         cry_type: dict[str, Any] = {
             "label": event["probable_type"] or "unknown",
-            "candidate_label": (
-                type_result.get("candidate_label") if type_result else None
-            ),
+            "candidate_label": event["type_candidate"],
             "confidence": event["type_confidence"],
             "accepted": bool(event["type_accepted"]),
             "informational": True,
@@ -377,13 +366,16 @@ class EventStore:
             "sensor_node": self.sensor_node,
             "processing_node": self.processing_node,
             "detector": {
-                "score": float(detector.get("score", event["maximum_detector_score"])),
+                "score": float(
+                    event["detector_score"] if event["detector_score"] is not None
+                    else event["maximum_detector_score"]
+                ),
                 "maximum_score": float(event["maximum_detector_score"]),
-                "threshold": detector.get("threshold"),
-                "model_version": Path(model_path).stem if model_path else None,
+                "threshold": event["detector_threshold"],
+                "model_version": event["detector_model_version"],
             },
             "cry_type": cry_type,
-            "audio_available": bool(inference.get("wav_path")),
+            "audio_available": False,
         }
 
     def _publish_transition_locked(
@@ -491,10 +483,23 @@ class EventStore:
             ),
         )
 
+    def has_clip(self, clip_id: str) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM clips WHERE clip_id=?", (clip_id,)
+            ).fetchone() is not None
+
     def acknowledge_notification(
         self, event_id: str, acknowledgement: dict[str, Any]
     ) -> bool:
         """Persist a Home Assistant delivery acknowledgment and clear its queue."""
+        if (
+            acknowledgement.get("schema_version") != 1
+            or acknowledgement.get("event_id") != event_id
+            or acknowledgement.get("status") != "delivered"
+        ):
+            LOGGER.warning("Ignoring invalid notification acknowledgment for %s", event_id)
+            return False
         with self._lock, self._connection:
             event = self._connection.execute(
                 "SELECT 1 FROM events WHERE event_id=?", (event_id,)
@@ -513,7 +518,9 @@ class EventStore:
                     event_id, acknowledged_at, acknowledgement_json
                 ) VALUES (?, ?, ?)
                 """,
-                (event_id, utc_now().isoformat(), json_text(acknowledgement)),
+                (event_id, utc_now().isoformat(), json_text({
+                    "schema_version": 1, "event_id": event_id, "status": "delivered",
+                })),
             )
             self._queue_raw_locked(
                 f"{NOTIFICATION_PENDING_PREFIX}/{event_id}",

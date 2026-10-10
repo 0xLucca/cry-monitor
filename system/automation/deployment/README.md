@@ -2,6 +2,8 @@
 
 Use a 64-bit Raspberry Pi OS host with Docker Engine and Docker Compose. From `system/automation/deployment`, copy `.env.example` to `.env` and choose the LAN interface, published ports, and persistent directories for this installation. Configure the sensor and receiver on the same LAN.
 
+For the HTTPS gateway, put the certificate chain in `cert.pem` and its private key in `key.pem` under `HOME_ASSISTANT_TLS_DIR`. Choose a certificate for the hostname clients use.
+
 ```sh
 docker compose config --quiet
 docker compose up -d --build

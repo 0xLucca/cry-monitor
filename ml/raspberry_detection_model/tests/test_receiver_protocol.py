@@ -5,6 +5,8 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -12,10 +14,45 @@ RUNTIME = Path(__file__).resolve().parents[1] / "raspberry_pi"
 sys.path.insert(0, str(RUNTIME))
 
 from cry_event_service import mqtt_credentials_from_environment  # noqa: E402
-from receiver_protocol import CLIP_RECEIVED_RESPONSE, receive_clip  # noqa: E402
+from receiver_protocol import CLIP_RECEIVED_RESPONSE, receive_clip, receive_exact  # noqa: E402
 
 
 class ReceiverProtocolTest(unittest.TestCase):
+    def test_trickling_connection_cannot_extend_total_deadline(self) -> None:
+        sender, receiver = socket.socketpair()
+        receiver.settimeout(1)
+        def send_slowly():
+            try:
+                for _ in range(20):
+                    sender.sendall(b"x")
+                    time.sleep(0.025)
+            except OSError:
+                pass
+        thread = threading.Thread(target=send_slowly)
+        thread.start()
+        try:
+            with self.assertRaises(TimeoutError):
+                receive_exact(receiver, 100, time.monotonic() + 0.1)
+            self.assertEqual(receiver.gettimeout(), 1)
+        finally:
+            receiver.close()
+            thread.join(timeout=2)
+            sender.close()
+        self.assertFalse(thread.is_alive())
+
+    def test_pcm2_rejects_bad_metadata_before_reading_audio(self) -> None:
+        for pre_trigger, score, threshold in ((5, 0.8, 0.5), (0, float("nan"), 0.5),
+                                               (0, 0.8, float("inf")), (0, -0.1, 0.5)):
+            sender, receiver = socket.socketpair()
+            try:
+                sender.sendall(struct.pack("<4sIHHIIffII", b"PCM2", 16000, 1, 16, 4,
+                                           pre_trigger, score, threshold, 1, 1))
+                with self.assertRaises(RuntimeError):
+                    receive_clip(receiver)
+            finally:
+                sender.close()
+                receiver.close()
+
     def test_clip_acknowledgement_has_fixed_wire_value(self) -> None:
         self.assertEqual(CLIP_RECEIVED_RESPONSE, b"CMO2")
 

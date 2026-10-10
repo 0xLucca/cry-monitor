@@ -93,13 +93,17 @@ def ensure_pairing() -> None:
     code_path = SECRET_DIR / "pairing.code"
     psk_path = SECRET_DIR / "clients.psk"
     if not code_path.is_file():
+        if psk_path.exists():
+            raise RuntimeError("Pairing code is missing; restore it without replacing the existing PSK")
         create_pairing()
         return
 
     code = code_path.read_text(encoding="utf-8").strip()
     identity, psk = derive_pairing(crockford_decode(code))
     expected_line = f"{identity}:{psk.hex()}\n"
-    if not psk_path.is_file() or psk_path.read_text(encoding="utf-8") != expected_line:
+    if psk_path.exists() and psk_path.read_text(encoding="utf-8") != expected_line:
+        raise RuntimeError("Pairing files disagree; restore the matching files without rotating credentials")
+    if not psk_path.is_file():
         atomic_write(psk_path, expected_line, 0o600)
 
 
@@ -119,6 +123,8 @@ def ensure_mqtt_credentials() -> None:
     )
     if complete:
         return
+    if password_database.exists() or any(path.exists() for path in (*username_files.values(), *password_files.values())):
+        raise RuntimeError("Incomplete MQTT credentials; restore the missing files without rotating existing secrets")
 
     credentials = {
         "receiver": ("cry_publisher", secrets.token_urlsafe(32)),
@@ -149,6 +155,21 @@ def ensure_directories() -> None:
     os.chmod(MOSQUITTO_DATA_DIR, 0o750)
 
 
+def ensure_service_secrets() -> None:
+    # Preserve the canonical files and expose only each service's required copies.
+    for service, names, uid in (
+        ("gateway", ("clients.psk",), 0),
+        ("receiver", ("receiver-mqtt.username", "receiver-mqtt.password"), 10001),
+        ("broker", ("mosquitto.passwd",), 1883),
+        ("discovery", ("receiver-id",), 10002),
+    ):
+        directory = SECRET_DIR / service
+        directory.mkdir(exist_ok=True)
+        os.chmod(directory, 0o711)
+        for name in names:
+            atomic_write(directory / name, (SECRET_DIR / name).read_text(), 0o400, uid, uid)
+
+
 def ensure() -> None:
     SECRET_DIR.mkdir(parents=True, exist_ok=True)
     # Services use separate numeric UIDs. Allow traversal of the shared mount
@@ -158,20 +179,15 @@ def ensure() -> None:
 
     receiver_id_path = SECRET_DIR / "receiver-id"
     if not receiver_id_path.is_file():
+        if (SECRET_DIR / "clients.psk").exists() or (SECRET_DIR / "pairing.code").exists():
+            raise RuntimeError("Receiver ID is missing; restore it without changing the existing pairing")
         atomic_write(receiver_id_path, f"{uuid.uuid4()}\n", 0o644)
 
     ensure_pairing()
 
     ensure_mqtt_credentials()
+    ensure_service_secrets()
     print_summary()
-
-
-def rotate_pairing() -> None:
-    SECRET_DIR.mkdir(parents=True, exist_ok=True)
-    code, identity, _ = create_pairing()
-    print("Pairing credentials rotated. Restart tls-gateway and factory-reset the ESP32.")
-    print(f"ESP32 identity: {identity}")
-    print(f"ESP32 pairing code: {code}")
 
 
 def read_secret(name: str) -> str:
@@ -184,20 +200,21 @@ def print_summary() -> None:
     print("Cry Monitor initialization complete.")
     print(f"Receiver ID: {read_secret('receiver-id')}")
     print(f"ESP32 identity: {identity}")
-    print(f"ESP32 pairing code: {read_secret('pairing.code')}")
     print(f"Home Assistant MQTT username: {read_secret('homeassistant-mqtt.username')}")
-    print(f"Home Assistant MQTT password: {read_secret('homeassistant-mqtt.password')}")
     print("Secrets were reused when already present; container restarts do not rotate them.")
+    print("Read pairing.code and homeassistant-mqtt.password locally when configuring devices.")
 
 
 def main() -> int:
     command = sys.argv[1] if len(sys.argv) > 1 else "ensure"
     if command == "ensure":
+        controllers = Path("/sys/fs/cgroup/cgroup.controllers")
+        if controllers.is_file() and "memory" not in controllers.read_text().split():
+            raise SystemExit("Memory cgroup is disabled; enable it on the host before starting this stack")
         ensure()
         return 0
     if command == "rotate-pairing":
-        rotate_pairing()
-        return 0
+        raise SystemExit("Pairing rotation requires a reviewed migration that preserves ESP32 NVS")
     raise SystemExit(f"Unknown command: {command}")
 
 

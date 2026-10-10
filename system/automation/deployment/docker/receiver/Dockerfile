@@ -1,6 +1,7 @@
 FROM python:3.11-slim-bookworm AS model-builder
 
-RUN python -m pip install --no-cache-dir "onnx>=1.16,<2"
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2,<27" \
+    && python -m pip install --no-cache-dir "onnx>=1.16,<2"
 
 COPY ml/raspberry_detection_model/build_shared_onnx_pipeline.py /build/build_shared_onnx_pipeline.py
 COPY ml/raspberry_detection_model/artifacts/efficientat_mn10_binary_v2/efficientat_mn10_cry_instance.onnx /build/detector.onnx
@@ -14,14 +15,17 @@ RUN python /build/build_shared_onnx_pipeline.py \
 FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    ORT_DISABLE_TELEMETRY=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libsndfile1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY ml/raspberry_detection_model/raspberry_pi/requirements.txt /tmp/requirements.txt
-RUN python -m pip install --no-cache-dir -r /tmp/requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2,<27" \
+    && python -m pip install --no-cache-dir -r /tmp/requirements.txt \
+    && python -m pip uninstall -y pip setuptools wheel
 
 COPY ml/raspberry_detection_model/raspberry_pi/ /app/ml/raspberry_detection_model/raspberry_pi/
 COPY ml/raspberry_classification_model/raspberry_pi/ /app/ml/raspberry_classification_model/raspberry_pi/

@@ -18,7 +18,6 @@ def inference(at: datetime, *, cry: bool, score: float = 0.9) -> dict:
     return {
         "received_at_utc": at.isoformat(),
         "client": {"host": "192.0.2.1", "port": 1000},
-        "wav_path": None,
         "model_path": "/models/efficientat_mn10_cry_instance.onnx",
         "model_sha256": "test",
         "esp32": {
@@ -63,14 +62,93 @@ class EventStoreTest(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_rejected_candidate_is_stored_without_event_or_message(self) -> None:
+    def test_rejected_candidate_keeps_only_retry_identity(self) -> None:
         transition = self.store.handle_inference(inference(self.start, cry=False))
 
         self.assertIsNone(transition)
         self.assertEqual(len(self.rows("clips")), 1)
-        self.assertIsNone(self.rows("clips")[0]["event_id"])
+        self.assertEqual(set(self.rows("clips")[0].keys()), {"clip_id"})
         self.assertEqual(self.rows("events"), [])
         self.assertEqual(self.rows("mqtt_outbox"), [])
+
+    def test_only_episode_summary_is_persisted(self) -> None:
+        record = inference(self.start, cry=True)
+        record["wav_path"] = "/private/obsolete.wav"
+        record["private_debug"] = "do-not-store-this"
+        transition = self.store.handle_inference(record)
+        self.assertFalse(transition["audio_available"])
+        self.assertEqual(transition["detector"]["score"], 0.9)
+        self.assertEqual(transition["detector"]["threshold"], 0.182690)
+        self.assertEqual(len(self.rows("events")), 1)
+        self.assertEqual(set(self.rows("clips")[0].keys()), {"clip_id"})
+        with sqlite3.connect(self.database) as db:
+            dump = "\n".join(db.iterdump())
+        self.assertNotIn("obsolete.wav", dump)
+        self.assertNotIn("do-not-store-this", dump)
+        self.assertNotIn("inference_record_json", dump)
+
+    def test_legacy_database_preserves_episodes_delivery_and_retry_ids(self) -> None:
+        first = inference(self.start, cry=True)
+        first["cry_type_classifier"]["label"] = "unknown"
+        first["cry_type_classifier"]["accepted"] = False
+        first["clip_id"] = "clip-legacy-first"
+        second = inference(self.start + timedelta(seconds=5), cry=True, score=0.7)
+        second["cry_type_classifier"] = None
+        second["clip_id"] = "clip-legacy-last"
+        event_id = self.store.handle_inference(first)["event_id"]
+        self.store.handle_inference(second)
+        self.store.acknowledge_notification(event_id, {
+            "schema_version": 1, "event_id": event_id, "status": "delivered",
+        })
+        self.store.expire_events(self.start + timedelta(seconds=21))
+        outbox_before = [dict(row) for row in self.rows("mqtt_outbox")]
+        self.store.close()
+        with sqlite3.connect(self.database) as db:
+            for column in ("type_candidate", "detector_score", "detector_threshold", "detector_model_version"):
+                db.execute(f"ALTER TABLE events DROP COLUMN {column}")
+            db.execute("DROP TABLE clips")
+            db.execute("""CREATE TABLE clips (
+                clip_id TEXT PRIMARY KEY, event_id TEXT REFERENCES events(event_id),
+                received_at TEXT, sequence INTEGER, audio_path TEXT, audio_sha256 TEXT,
+                duration_s REAL, esp32_score REAL, detector_score REAL,
+                detector_threshold REAL, cry_detected INTEGER, type_result_json TEXT,
+                inference_record_json TEXT
+            )""")
+            for record in (first, second):
+                db.execute("INSERT INTO clips VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                    record["clip_id"], event_id, record["received_at_utc"], 42,
+                    "/private/legacy.wav", "old-audio-hash", 5, 0.75,
+                    record["raspberry_detector"]["score"], 0.182690, 1,
+                    json.dumps(record["cry_type_classifier"]), json.dumps(record),
+                ))
+        # Failed migration rolls back DDL and leaves the original database usable.
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE clips SET inference_record_json='invalid-json' WHERE clip_id=?", (second["clip_id"],))
+        with self.assertRaises(json.JSONDecodeError):
+            EventStore(self.database)
+        with sqlite3.connect(self.database) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
+            self.assertNotIn("type_candidate", columns)
+            self.assertEqual(db.execute("SELECT count(*) FROM clips").fetchone()[0], 2)
+            db.execute("UPDATE clips SET inference_record_json=? WHERE clip_id=?", (json.dumps(second), second["clip_id"]))
+        self.store = EventStore(self.database, episode_gap_seconds=15.0)
+        payload = self.store._event_payload(event_id)
+        self.assertEqual(payload["state"], "ended")
+        self.assertEqual(payload["cry_type"]["label"], "unknown")
+        self.assertEqual(payload["cry_type"]["candidate_label"], "tired")
+        self.assertEqual(payload["detector"]["score"], 0.7)
+        self.assertEqual(payload["detector"]["threshold"], 0.182690)
+        self.assertEqual(payload["detector"]["model_version"], "efficientat_mn10_cry_instance")
+        self.assertFalse(payload["audio_available"])
+        self.assertEqual([dict(row) for row in self.rows("mqtt_outbox")], outbox_before)
+        self.assertEqual(len(self.rows("notification_deliveries")), 1)
+        self.assertTrue(self.store.has_clip(first["clip_id"]))
+        self.assertTrue(self.store.has_clip(second["clip_id"]))
+        self.assertEqual(set(self.rows("clips")[0].keys()), {"clip_id"})
+        self.assertIsNone(self.store.handle_inference(first))
+        self.assertEqual(self.store.handle_inference(
+            inference(self.start + timedelta(seconds=30), cry=True)
+        )["state"], "confirmed")
 
     def test_repeated_confirmations_form_one_episode_and_end_once(self) -> None:
         first = self.store.handle_inference(inference(self.start, cry=True))
@@ -113,7 +191,7 @@ class EventStoreTest(unittest.TestCase):
     def test_notification_acknowledgment_is_durable_and_idempotent(self) -> None:
         transition = self.store.handle_inference(inference(self.start, cry=True))
         event_id = transition["event_id"]
-        acknowledgement = {"event_id": event_id, "status": "delivered"}
+        acknowledgement = {"schema_version": 1, "event_id": event_id, "status": "delivered"}
 
         self.assertTrue(
             self.store.acknowledge_notification(event_id, acknowledgement)
@@ -137,6 +215,42 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(len(self.rows("events")), 2)
         states = sorted(row["state"] for row in self.rows("events"))
         self.assertEqual(states, ["confirmed", "ended"])
+
+    def test_acknowledgement_persists_only_delivery_fields(self) -> None:
+        event_id = self.store.handle_inference(inference(self.start, cry=True))["event_id"]
+        self.store.acknowledge_notification(event_id, {
+            "schema_version": 1, "event_id": event_id, "status": "delivered",
+            "audio": "do-not-store-this",
+        })
+        acknowledgement = json.loads(self.rows("notification_deliveries")[0]["acknowledgement_json"])
+        self.assertEqual(acknowledgement, {
+            "schema_version": 1, "event_id": event_id, "status": "delivered",
+        })
+
+    def test_invalid_ack_does_not_clear_pending_notification(self) -> None:
+        event_id = self.store.handle_inference(inference(self.start, cry=True))["event_id"]
+        messages_before = len(self.rows("mqtt_outbox"))
+        for fields in ({"schema_version": 2, "status": "delivered"},
+                       {"schema_version": 1, "status": "failed"},
+                       {"schema_version": 1, "status": "delivered", "event_id": "different-event"},
+                       {"status": "delivered"}):
+            self.assertFalse(self.store.acknowledge_notification(event_id, {"event_id": event_id, **fields}))
+        self.assertEqual(self.rows("notification_deliveries"), [])
+        self.assertEqual(len(self.rows("mqtt_outbox")), messages_before)
+
+    def test_clip_identity_is_deduplicated_across_restart_and_episode_gap(self) -> None:
+        record = {**inference(self.start, cry=True), "clip_id": "clip-synthetic-upload"}
+        self.store.handle_inference(record)
+        self.store.close()
+        self.store = EventStore(self.database, episode_gap_seconds=15.0)
+        # Startup may expire the historical episode. A retry must not create another.
+        messages_before = len(self.rows("mqtt_outbox"))
+        record["received_at_utc"] = (self.start + timedelta(seconds=30)).isoformat()
+        self.assertIsNone(self.store.handle_inference(record))
+        self.assertTrue(self.store.has_clip(record["clip_id"]))
+        self.assertEqual(len(self.rows("clips")), 1)
+        self.assertEqual(len(self.rows("events")), 1)
+        self.assertEqual(len(self.rows("mqtt_outbox")), messages_before)
 
     def test_follow_up_classification_never_replaces_initial_type(self) -> None:
         self.store.handle_inference(inference(self.start, cry=True))
