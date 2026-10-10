@@ -9,9 +9,10 @@ import os
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 LOGGER = logging.getLogger("cry_event_service")
 EVENT_TOPIC = "nursery/v1/cry/events"
@@ -53,6 +54,8 @@ class EventStore:
         self.room_id = room_id
         self.sensor_node = sensor_node
         self.processing_node = processing_node
+        self.outbox_ready = threading.Event()
+        self._outbox_generation = 0
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(
             database_path, timeout=30.0, check_same_thread=False
@@ -64,6 +67,16 @@ class EventStore:
         self._create_schema()
         self._migrate_clip_metadata()
         self.expire_events(utc_now())
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Wake publication only after newly queued messages are durable."""
+        with self._lock:
+            generation = self._outbox_generation
+            with self._connection:
+                yield
+            if self._outbox_generation != generation:
+                self.outbox_ready.set()
 
     def _create_schema(self) -> None:
         with self._connection:
@@ -200,7 +213,7 @@ class EventStore:
         episode is open, later confirmed clips extend its lifetime but must not
         be classified again or replace its initial type estimate.
         """
-        with self._lock, self._connection:
+        with self._transaction():
             self._expire_locked(received_at)
             return self._open_event() is None
 
@@ -211,7 +224,7 @@ class EventStore:
         is_cry = bool(detector["cry_detected"])
         clip_id = record.get("clip_id") or f"clip-{uuid.uuid4()}"
 
-        with self._lock, self._connection:
+        with self._transaction():
             if self.has_clip(clip_id):
                 return None
             self._expire_locked(received_at)
@@ -287,7 +300,7 @@ class EventStore:
             return transition
 
     def expire_events(self, now: datetime | None = None) -> list[dict[str, Any]]:
-        with self._lock, self._connection:
+        with self._transaction():
             return self._expire_locked(now or utc_now())
 
     def _expire_locked(self, now: datetime) -> list[dict[str, Any]]:
@@ -482,6 +495,7 @@ class EventStore:
                 utc_now().isoformat(),
             ),
         )
+        self._outbox_generation += 1
 
     def has_clip(self, clip_id: str) -> bool:
         with self._lock:
@@ -500,7 +514,7 @@ class EventStore:
         ):
             LOGGER.warning("Ignoring invalid notification acknowledgment for %s", event_id)
             return False
-        with self._lock, self._connection:
+        with self._transaction():
             event = self._connection.execute(
                 "SELECT 1 FROM events WHERE event_id=?", (event_id,)
             ).fetchone()
@@ -632,6 +646,7 @@ class MqttOutboxWorker:
                 qos=1,
                 retain=True,
             )
+            self.store.outbox_ready.set()
             LOGGER.info("Connected to MQTT broker %s:%d", self.host, self.port)
         else:
             LOGGER.error("MQTT connection rejected: %s", reason)
@@ -667,10 +682,12 @@ class MqttOutboxWorker:
     def start(self) -> None:
         self.client.connect_async(self.host, self.port, keepalive=30)
         self.client.loop_start()
+        self.store.outbox_ready.set()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self.store.outbox_ready.set()
         self._thread.join(timeout=5.0)
         if self._connected.is_set():
             self.client.publish(
@@ -683,7 +700,15 @@ class MqttOutboxWorker:
         self.client.loop_stop()
 
     def _run(self) -> None:
-        while not self._stop.wait(1.0):
+        while not self._stop.is_set():
+            # Clear before reading the database: a concurrent commit is either
+            # visible to this drain or leaves a signal for the next iteration.
+            # The timeout remains for episode expiry and recovery, not normal
+            # notification scheduling.
+            self.store.outbox_ready.wait(timeout=1.0)
+            self.store.outbox_ready.clear()
+            if self._stop.is_set():
+                break
             for transition in self.store.expire_events():
                 LOGGER.info(
                     "Ended cry episode event_id=%s revision=%s",
@@ -692,7 +717,18 @@ class MqttOutboxWorker:
                 )
             if not self._connected.is_set():
                 continue
-            for message in self.store.pending_messages():
+            if not self._drain_pending():
+                # Keep a bounded backoff on failure even if new clips arrive.
+                self._stop.wait(1.0)
+
+    def _drain_pending(self) -> bool:
+        while not self._stop.is_set() and self._connected.is_set():
+            messages = self.store.pending_messages()
+            if not messages:
+                break
+            for message in messages:
+                if self._stop.is_set() or not self._connected.is_set():
+                    return True
                 try:
                     info = self.client.publish(
                         str(message["topic"]),
@@ -707,7 +743,8 @@ class MqttOutboxWorker:
                 except Exception as exc:
                     self.store.mark_failed(int(message["outbox_id"]), str(exc))
                     LOGGER.warning("MQTT outbox publish failed: %s", exc)
-                    break
+                    return False
+        return True
 
 
 def mqtt_credentials_from_environment() -> tuple[str, str]:

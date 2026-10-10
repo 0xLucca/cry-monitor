@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -14,6 +15,75 @@ static const char *TAG = "wifi_station";
 #define WIFI_STATION_CONNECTED_BIT BIT0
 #define WIFI_PROVISIONING_AP_CHANNEL 1
 #define WIFI_PROVISIONING_MAX_CONNECTIONS 4
+#define WIFI_AP_HINT_MAGIC UINT32_C(0x57415001)
+
+typedef struct {
+    uint32_t magic;
+    uint8_t ssid[WIFI_CREDENTIALS_MAX_SSID_LEN];
+    uint8_t bssid[6];
+    uint8_t channel;
+} wifi_ap_hint_t;
+
+// Retain only an AP hint across deep sleep. Credentials remain in their existing
+// NVS namespace, and recording never incurs a flash write to update this hint.
+static RTC_DATA_ATTR wifi_ap_hint_t s_ap_hint;
+
+static bool wifi_station_apply_ap_hint(wifi_config_t *config)
+{
+    static const uint8_t empty_bssid[6] = {0};
+
+    if (s_ap_hint.magic != WIFI_AP_HINT_MAGIC ||
+        s_ap_hint.channel < 1 || s_ap_hint.channel > 14 ||
+        (s_ap_hint.bssid[0] & 1U) != 0 ||
+        memcmp(s_ap_hint.bssid, empty_bssid, sizeof(empty_bssid)) == 0 ||
+        memcmp(s_ap_hint.ssid, config->sta.ssid, sizeof(s_ap_hint.ssid)) != 0) {
+        return false;
+    }
+
+    config->sta.channel = s_ap_hint.channel;
+    config->sta.bssid_set = true;
+    memcpy(config->sta.bssid, s_ap_hint.bssid, sizeof(s_ap_hint.bssid));
+    return true;
+}
+
+static void wifi_station_remember_ap(void)
+{
+    wifi_ap_record_t ap = {0};
+
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return;
+    }
+
+    s_ap_hint.magic = 0;
+    memset(s_ap_hint.ssid, 0, sizeof(s_ap_hint.ssid));
+    memcpy(s_ap_hint.ssid, ap.ssid, strnlen((const char *) ap.ssid, sizeof(s_ap_hint.ssid)));
+    memcpy(s_ap_hint.bssid, ap.bssid, sizeof(s_ap_hint.bssid));
+    s_ap_hint.channel = ap.primary;
+    s_ap_hint.magic = WIFI_AP_HINT_MAGIC;
+    ESP_LOGI(TAG, "Remembered Wi-Fi AP in RTC memory: channel=%u", ap.primary);
+}
+
+// Called with the station mutex held, so stopping the radio cannot race a retry.
+static esp_err_t wifi_station_retry(wifi_station_t *station)
+{
+    if (station->using_ap_hint) {
+        wifi_config_t config = {0};
+
+        // A replaced router or changed topology must not leave the station
+        // pinned to a stale BSSID. Retry by SSID after the first failed attempt.
+        s_ap_hint.magic = 0;
+        ESP_RETURN_ON_ERROR(esp_wifi_get_config(WIFI_IF_STA, &config), TAG, "Failed to read STA configuration");
+        config.sta.scan_method = WIFI_FAST_SCAN;
+        config.sta.channel = 0;
+        config.sta.bssid_set = false;
+        memset(config.sta.bssid, 0, sizeof(config.sta.bssid));
+        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "Failed to clear stale AP hint");
+        station->using_ap_hint = false;
+        ESP_LOGW(TAG, "Wi-Fi AP hint failed; falling back to fast SSID search on all channels");
+    }
+
+    return esp_wifi_connect();
+}
 
 static void wifi_station_lock(wifi_station_t *station)
 {
@@ -98,27 +168,36 @@ static void wifi_station_event_handler(
             "Disconnected: %s (%d)",
             reason_text,
             (int) event->reason);
-        wifi_station_unlock(station);
-
         ESP_LOGW(TAG, "Wi-Fi disconnected: reason=%d (%s)", event->reason, reason_text);
         if (station->auto_reconnect) {
-            wifi_station_lock(station);
             station->status.state = WIFI_STATION_STATE_CONNECTING;
-            wifi_station_unlock(station);
-            esp_wifi_connect();
+            esp_err_t result = wifi_station_retry(station);
+            if (result != ESP_OK) {
+                station->auto_reconnect = false;
+                station->status.state = WIFI_STATION_STATE_FAILED;
+                snprintf(station->status.last_error, sizeof(station->status.last_error),
+                         "Reconnect failed: %s", esp_err_to_name(result));
+                ESP_LOGE(TAG, "%s", station->status.last_error);
+            }
         }
+        wifi_station_unlock(station);
         return;
     }
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
 
-        xEventGroupSetBits(station->event_group, WIFI_STATION_CONNECTED_BIT);
         wifi_station_lock(station);
+        if (!station->auto_reconnect) {
+            wifi_station_unlock(station);
+            return;
+        }
+        wifi_station_remember_ap();
         station->status.connected = true;
         station->status.state = WIFI_STATION_STATE_CONNECTED;
         station->status.last_disconnect_reason = WIFI_REASON_UNSPECIFIED;
         wifi_station_set_error_locked(station, NULL);
+        xEventGroupSetBits(station->event_group, WIFI_STATION_CONNECTED_BIT);
         wifi_station_unlock(station);
         ESP_LOGI(TAG, "Wi-Fi connected, IP=" IPSTR, IP2STR(&event->ip_info.ip));
     }
@@ -190,19 +269,27 @@ esp_err_t wifi_station_connect(wifi_station_t *station, const wifi_credentials_t
 {
     wifi_config_t wifi_cfg = {
         .sta = {
-            .scan_method = WIFI_ALL_CHANNEL_SCAN,
-            .failure_retry_cnt = 5,
+            .scan_method = WIFI_FAST_SCAN,
         },
     };
 
-    if (station == NULL || credentials == NULL || !credentials->valid) {
+    if (station == NULL || !station->initialized || credentials == NULL || !credentials->valid) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    memcpy(wifi_cfg.sta.ssid, credentials->ssid, strlen(credentials->ssid));
-    memcpy(wifi_cfg.sta.password, credentials->password, strlen(credentials->password) + 1U);
+    const size_t ssid_length = strnlen(credentials->ssid, sizeof(credentials->ssid));
+    const size_t password_length = strnlen(credentials->password, sizeof(credentials->password));
+    if (ssid_length == 0 || ssid_length > WIFI_CREDENTIALS_MAX_SSID_LEN ||
+        password_length > WIFI_CREDENTIALS_MAX_PASSWORD_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(wifi_cfg.sta.ssid, credentials->ssid, ssid_length);
+    memcpy(wifi_cfg.sta.password, credentials->password, password_length + 1U);
 
-    station->auto_reconnect = true;
+    wifi_station_lock(station);
+    station->auto_reconnect = false;
+    station->using_ap_hint = wifi_station_apply_ap_hint(&wifi_cfg);
+    wifi_station_unlock(station);
     xEventGroupClearBits(station->event_group, WIFI_STATION_CONNECTED_BIT);
 
     ESP_RETURN_ON_ERROR(
@@ -214,14 +301,20 @@ esp_err_t wifi_station_connect(wifi_station_t *station, const wifi_credentials_t
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg), TAG, "Failed to configure STA");
 
     wifi_station_lock(station);
+    station->auto_reconnect = true;
     station->status.connected = false;
     station->status.state = WIFI_STATION_STATE_CONNECTING;
     station->status.last_disconnect_reason = WIFI_REASON_UNSPECIFIED;
     wifi_station_set_error_locked(station, NULL);
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s': fast scan, hint=%s, channel=%u",
+             credentials->ssid, station->using_ap_hint ? "rtc" : "none", wifi_cfg.sta.channel);
+    esp_err_t result = esp_wifi_connect();
+    if (result != ESP_OK) {
+        station->auto_reconnect = false;
+        station->status.state = WIFI_STATION_STATE_FAILED;
+    }
     wifi_station_unlock(station);
-
-    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID '%s'", credentials->ssid);
-    return esp_wifi_connect();
+    return result;
 }
 
 void wifi_station_stop_driver(wifi_station_t *station)
@@ -230,10 +323,13 @@ void wifi_station_stop_driver(wifi_station_t *station)
         return;
     }
 
+    wifi_station_lock(station);
     station->auto_reconnect = false;
     xEventGroupClearBits(station->event_group, WIFI_STATION_CONNECTED_BIT);
     esp_wifi_stop();
     station->started = false;
+    station->status.connected = false;
+    wifi_station_unlock(station);
 }
 
 bool wifi_station_wait_until_connected(wifi_station_t *station, TickType_t timeout_ticks)
@@ -260,11 +356,14 @@ void wifi_station_disconnect(wifi_station_t *station)
         return;
     }
 
+    wifi_station_lock(station);
     station->auto_reconnect = false;
     xEventGroupClearBits(station->event_group, WIFI_STATION_CONNECTED_BIT);
     if (station->started) {
         esp_wifi_disconnect();
     }
+    station->status.connected = false;
+    wifi_station_unlock(station);
 }
 
 esp_err_t wifi_station_start_provisioning_ap(

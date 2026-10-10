@@ -18,6 +18,43 @@ from receiver_protocol import CLIP_RECEIVED_RESPONSE, receive_clip, receive_exac
 
 
 class ReceiverProtocolTest(unittest.TestCase):
+    def test_progressive_clip_waits_for_final_samples_and_rejects_truncation(self):
+        payload = bytes(range(256)) * 625
+        frame = struct.pack("<4sIHHIIffII", b"PCM2", 16000, 1, 16, 80000,
+                            20224, 0.9, 0.475, 76000, 17) + payload
+        for truncated in (False, True):
+            sender, receiver = socket.socketpair()
+            receiver.settimeout(1)
+            complete = threading.Event()
+            results, failures = [], []
+            def receive():
+                try:
+                    results.append(receive_clip(receiver))
+                except Exception as error:
+                    failures.append(error)
+                finally:
+                    complete.set()
+            thread = threading.Thread(target=receive)
+            thread.start()
+            try:
+                sender.sendall(frame[:80036])
+                self.assertFalse(complete.wait(0.03))
+                if not truncated:
+                    sender.sendall(frame[80036:])
+                sender.close()
+                self.assertTrue(complete.wait(1))
+                if truncated:
+                    self.assertFalse(results)
+                    self.assertTrue(failures)
+                else:
+                    self.assertFalse(failures)
+                    self.assertEqual(results[0][1], payload)
+                    self.assertEqual(results[0][0]["sample_count"], 80000)
+            finally:
+                sender.close()
+                receiver.close()
+                thread.join(timeout=2)
+
     def test_trickling_connection_cannot_extend_total_deadline(self) -> None:
         sender, receiver = socket.socketpair()
         receiver.settimeout(1)

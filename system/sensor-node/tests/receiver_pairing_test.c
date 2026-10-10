@@ -16,7 +16,9 @@ static unsigned enrollments;
 static jmp_buf reset_boundary;
 static unsigned active_connections, connection_attempts;
 static size_t write_limit, uploaded_bytes, fail_write_after;
-static uint8_t uploaded[16384];
+static uint8_t uploaded[160036];
+static unsigned ack_reads;
+static const char *pcm2_fixture_path;
 static bool bad_clip_ack;
 
 int nvs_open(const char *name, int mode, nvs_handle_t *handle)
@@ -113,7 +115,7 @@ ssize_t esp_tls_conn_write(esp_tls_t *tls, const void *value, size_t length)
     return (ssize_t) length;
 }
 ssize_t esp_tls_conn_read(esp_tls_t *tls, void *value, size_t length)
-{ assert(length == 4); memcpy(value, tls->response, length); return (ssize_t) length; }
+{ assert(length == 4); if (tls->pcm_upload) ++ack_reads; memcpy(value, tls->response, length); return (ssize_t) length; }
 mbedtls_ssl_context *esp_tls_get_ssl_context(esp_tls_t *tls) { return tls; }
 const char *mbedtls_ssl_get_version(mbedtls_ssl_context *tls) { (void) tls; return "TLSv1.3"; }
 const char *mbedtls_ssl_get_ciphersuite(mbedtls_ssl_context *tls) { (void) tls; return "CHACHA20"; }
@@ -158,8 +160,75 @@ static void recovered(void)
     assert(memcmp(durable.pairing_psk, zero, 32) == 0);
 }
 
-int main(void)
+static void test_progressive_upload(receiver_credentials_t *credentials)
 {
+    static int16_t samples[80000];
+    static uint8_t reference[sizeof(uploaded)];
+    for (size_t i = 0; i < 80000; ++i) samples[i] = (int16_t) ((i * 7919U) ^ (i >> 2));
+    uploaded_bytes = 0; write_limit = 0;
+    assert(receiver_connection_send_pcm2(credentials, 16000, 1, 16, samples, 80000,
+        20224, 0.9f, 0.475f, 76000, 17, NULL, 0) == ESP_OK);
+    assert(uploaded_bytes == sizeof(reference));
+    memcpy(reference, uploaded, sizeof(reference));
+    if (pcm2_fixture_path != NULL) {
+        FILE *fixture = fopen(pcm2_fixture_path, "wb");
+        assert(fixture != NULL);
+        assert(fwrite(reference, 1, sizeof(reference), fixture) == sizeof(reference));
+        assert(fclose(fixture) == 0);
+    }
+
+    receiver_upload_session_t *session = NULL;
+    uploaded_bytes = 0; write_limit = 37;
+    unsigned reads_before = ack_reads;
+    assert(receiver_connection_open_upload(credentials, &session, NULL, 0) == ESP_OK);
+    assert(receiver_connection_write_pcm2(session, samples, 1, NULL, 0) == ESP_ERR_INVALID_STATE);
+    assert(receiver_connection_finish_pcm2(session, NULL, 0) == ESP_ERR_INVALID_STATE);
+    assert(receiver_connection_begin_pcm2(session, 16000, 1, 16, 80000,
+        20224, 0.9f, 0.475f, 76000, 17, NULL, 0) == ESP_OK);
+    assert(uploaded_bytes == 36 && ack_reads == reads_before);
+    const size_t chunks[] = {1, 511, 2048, 97, 4096, 512};
+    for (size_t sent = 0, index = 0; sent < 80000; ++index) {
+        size_t count = chunks[index % (sizeof(chunks) / sizeof(chunks[0]))];
+        if (count > 80000 - sent) count = 80000 - sent;
+        assert(receiver_connection_finish_pcm2(session, NULL, 0) == ESP_ERR_INVALID_STATE);
+        assert(receiver_connection_write_pcm2(session, samples + sent, count, NULL, 0) == ESP_OK);
+        sent += count;
+        assert(uploaded_bytes == 36 + sent * sizeof(int16_t));
+        assert(memcmp(uploaded, reference, uploaded_bytes) == 0);
+        vTaskDelay(5); // New audio may arrive between writes; no ACK may be read yet.
+    }
+    assert(ack_reads == reads_before);
+    assert(receiver_connection_write_pcm2(session, samples, 1, NULL, 0) == ESP_ERR_INVALID_ARG);
+    assert(receiver_connection_finish_pcm2(session, NULL, 0) == ESP_OK);
+    assert(ack_reads == reads_before + 1);
+    assert(memcmp(uploaded, reference, sizeof(reference)) == 0);
+    assert(receiver_connection_finish_pcm2(session, NULL, 0) == ESP_ERR_INVALID_STATE);
+    assert(receiver_connection_write_pcm2(session, samples, 1, NULL, 0) == ESP_ERR_INVALID_STATE);
+    receiver_connection_close_upload(&session);
+
+    uploaded_bytes = 0; fail_write_after = 50;
+    assert(receiver_connection_open_upload(credentials, &session, NULL, 0) == ESP_OK);
+    assert(receiver_connection_begin_pcm2(session, 16000, 1, 16, 80000,
+        20224, 0.9f, 0.475f, 76000, 17, NULL, 0) == ESP_OK);
+    assert(receiver_connection_write_pcm2(session, samples, 512, NULL, 0) == ESP_FAIL);
+    fail_write_after = 0;
+    assert(receiver_connection_write_pcm2(session, samples, 512, NULL, 0) == ESP_ERR_INVALID_STATE);
+    assert(receiver_connection_finish_pcm2(session, NULL, 0) == ESP_ERR_INVALID_STATE);
+    receiver_connection_close_upload(&session);
+
+    // A fresh session restarts at sample zero with identical metadata and bytes.
+    uploaded_bytes = 0; write_limit = 0;
+    assert(receiver_connection_send_pcm2(credentials, 16000, 1, 16, samples, 80000,
+        20224, 0.9f, 0.475f, 76000, 17, NULL, 0) == ESP_OK);
+    assert(uploaded_bytes == sizeof(reference));
+    assert(memcmp(uploaded, reference, sizeof(reference)) == 0);
+    assert(active_connections == 0);
+    puts("Progressive PCM2: all 80000 samples and 36 header bytes match buffered upload exactly; partial writes, bounds, completion and retry passed");
+}
+
+int main(int argc, char **argv)
+{
+    pcm2_fixture_path = argc > 1 ? argv[1] : NULL;
     receiver_credentials_t credentials = fresh();
     assert(receiver_connection_validate(&credentials, NULL, 0) == ESP_OK);
     assert(enrollments == 1 && !boot_active && !durable.pairing_pending);
@@ -252,6 +321,7 @@ int main(void)
         2000, 0.9f, 0.5f, 1234, 42, NULL, 0) == ESP_OK);
     assert(active_connections == 0 && uploaded_bytes == 36 + sizeof(samples));
 
+    test_progressive_upload(&credentials);
     credentials.psk[0] ^= 1;
     assert(receiver_connection_open_upload(&credentials, &session, NULL, 0) != ESP_OK);
     assert(session == NULL && active_connections == 0);

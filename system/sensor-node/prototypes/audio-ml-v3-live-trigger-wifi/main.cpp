@@ -19,6 +19,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_rom_crc.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -150,7 +151,27 @@ static size_t s_trigger_pre_samples = 0;
 struct UploadRequest {
     uint32_t sequence;
     model_runner_result_t result;
+    uint32_t pre_trigger_samples;
+    int64_t capture_deadline_us;
 };
+constexpr size_t kStreamChunkSamples = 2048;
+static size_t s_clip_samples_ready = 0;
+static portMUX_TYPE s_clip_progress_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static size_t clip_samples_ready(void)
+{
+    portENTER_CRITICAL(&s_clip_progress_mux);
+    const size_t count = s_clip_samples_ready;
+    portEXIT_CRITICAL(&s_clip_progress_mux);
+    return count;
+}
+
+static void publish_clip_samples(size_t count)
+{
+    portENTER_CRITICAL(&s_clip_progress_mux);
+    s_clip_samples_ready = count;
+    portEXIT_CRITICAL(&s_clip_progress_mux);
+}
 constexpr size_t kNetworkTaskStackBytes = 8192;
 constexpr EventBits_t kNetworkInitialized = BIT0;
 constexpr EventBits_t kClipReady = BIT1;
@@ -1001,6 +1022,46 @@ static bool transmit_triggered_clip(uint32_t sequence, const model_runner_result
 }
 #else
 
+static esp_err_t send_progressive_clip(
+    receiver_upload_session_t *session, const UploadRequest &request,
+    char *error, size_t error_size)
+{
+    trace_stage("UPLOAD_BEGIN", request.sequence);
+    ESP_RETURN_ON_ERROR(receiver_connection_begin_pcm2(
+        session, kSampleRateHz, kChannelCount, kBitsPerSample, kClipSampleCount,
+        request.pre_trigger_samples, request.result.output_score, kTriggerThreshold,
+        (uint32_t) request.result.duration_us, request.sequence, error, error_size),
+        TAG, "Failed to begin progressive clip");
+
+    size_t sent_samples = 0;
+    while (sent_samples < kClipSampleCount) {
+        if ((xEventGroupGetBits(s_upload_events) & kClipCancelled) != 0) {
+            snprintf(error, error_size, "Capture cancelled during upload");
+            return ESP_FAIL;
+        }
+        // The short progress critical section provides the cross-core memory
+        // barrier after copying. Published samples remain immutable until this
+        // upload and any retry have ended; no network I/O holds the lock.
+        const size_t available = clip_samples_ready();
+        if (available == sent_samples) {
+            if (esp_timer_get_time() >= request.capture_deadline_us) {
+                snprintf(error, error_size, "Capture timed out during upload");
+                return ESP_ERR_TIMEOUT;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        const size_t remaining = available - sent_samples;
+        const size_t count = remaining < kStreamChunkSamples ? remaining : kStreamChunkSamples;
+        ESP_RETURN_ON_ERROR(receiver_connection_write_pcm2(
+            session, &s_trigger_clip[sent_samples], count, error, error_size),
+            TAG, "Failed to send progressive clip chunk");
+        sent_samples += count;
+    }
+    trace_stage("UPLOAD_PAYLOAD_DONE", request.sequence);
+    return receiver_connection_finish_pcm2(session, error, error_size);
+}
+
 static bool connect_and_send_pending_clip(const UploadRequest &request)
 {
     trace_stage("WIFI_CONNECT_BEGIN", request.sequence);
@@ -1022,23 +1083,7 @@ static bool connect_and_send_pending_clip(const UploadRequest &request)
             &s_receiver_credentials, &session, error, sizeof(error));
         if (result == ESP_OK) {
             trace_stage("TLS_READY", request.sequence);
-            // Capture owns the clip buffer until it signals readiness. Even
-            // slow connection attempts cannot delay the copy out of history.
-            EventBits_t bits = xEventGroupWaitBits(
-                s_upload_events, kClipReady | kClipCancelled,
-                pdFALSE, pdFALSE, pdMS_TO_TICKS(7000));
-            if ((bits & kClipCancelled) != 0 || (bits & kClipReady) == 0) {
-                receiver_connection_close_upload(&session);
-                ESP_LOGW(TAG, "Trigger %lu capture cancelled or timed out", (unsigned long) request.sequence);
-                return false;
-            }
-            trace_stage("UPLOAD_BEGIN", request.sequence);
-            result = receiver_connection_send_pcm2_prepared(
-                session, kSampleRateHz, kChannelCount, kBitsPerSample,
-                s_trigger_clip, kClipSampleCount, s_trigger_pre_samples,
-                request.result.output_score, kTriggerThreshold,
-                (uint32_t) request.result.duration_us, request.sequence,
-                error, sizeof(error));
+            result = send_progressive_clip(session, request, error, sizeof(error));
         }
         receiver_connection_close_upload(&session);
         if (result == ESP_OK) {
@@ -1145,10 +1190,35 @@ static bool capture_trigger_interval(uint64_t inference_window_end_sample)
     const size_t post_trigger_samples = kPostTriggerSamples;
 #endif
 
-    uint64_t required_end_sample = inference_window_end_sample + post_trigger_samples;
     int64_t deadline_us = esp_timer_get_time() +
         ((int64_t) post_trigger_samples * 1000000LL / kSampleRateHz) + 1000000LL;
 
+#if SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY
+    const uint64_t first_sample = inference_window_end_sample - pre_trigger_samples;
+    size_t copied_samples = 0;
+    while (copied_samples < kClipSampleCount) {
+        const uint64_t captured = history_total_samples();
+        const size_t available = captured > first_sample
+            ? (size_t) ((captured - first_sample) < kClipSampleCount
+                ? (captured - first_sample) : kClipSampleCount) : 0;
+        if (available == copied_samples) {
+            if (esp_timer_get_time() >= deadline_us) {
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        const size_t remaining = available - copied_samples;
+        const size_t count = remaining < kStreamChunkSamples ? remaining : kStreamChunkSamples;
+        if (!history_copy_range(first_sample + copied_samples, count, &s_trigger_clip[copied_samples])) {
+            return false;
+        }
+        copied_samples += count;
+        publish_clip_samples(copied_samples);
+    }
+    return true;
+#else
+    const uint64_t required_end_sample = inference_window_end_sample + post_trigger_samples;
     while (history_total_samples() < required_end_sample) {
         if (esp_timer_get_time() >= deadline_us) {
             return false;
@@ -1160,6 +1230,7 @@ static bool capture_trigger_interval(uint64_t inference_window_end_sample)
         inference_window_end_sample - pre_trigger_samples,
         kClipSampleCount,
         s_trigger_clip);
+#endif
 }
 
 static void inference_task(void *arg)
@@ -1299,7 +1370,15 @@ static void inference_task(void *arg)
         trace_stage("TRIGGER_VALID", s_trigger_sequence);
 #endif
 #if SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY
-        const UploadRequest request = {s_trigger_sequence, result};
+        const uint32_t pre_samples = (uint32_t) (
+            s_processing_window_end_sample < kPreTriggerSamples
+                ? s_processing_window_end_sample : kPreTriggerSamples);
+        const UploadRequest request = {
+            s_trigger_sequence, result, pre_samples,
+            esp_timer_get_time() +
+                (int64_t) (kClipSampleCount - pre_samples) * 1000000LL / kSampleRateHz + 1000000LL,
+        };
+        publish_clip_samples(0);
         xEventGroupClearBits(s_upload_events, kUploadCycleBits);
         if (xQueueSend(s_upload_requests, &request, 0) != pdTRUE) {
             ESP_LOGE(TAG, "Upload queue unexpectedly busy");
@@ -1333,9 +1412,12 @@ static void inference_task(void *arg)
 #if SENSOR_NODE_LOW_POWER_TRIGGER && SENSOR_NODE_SECURE_CONNECTIVITY
         if (clip_captured) {
             printf("TRACE:STAGE=CLIP_READY SEQUENCE=%" PRIu32
-                   " DEVICE_US=%" PRId64 " CAPTURE_START_SAMPLE=%" PRIu64 "\n",
+                   " DEVICE_US=%" PRId64 " CAPTURE_START_SAMPLE=%" PRIu64
+                   " PCM_CRC32=%08" PRIx32 "\n",
                    s_trigger_sequence, esp_timer_get_time(),
-                   s_processing_window_end_sample - s_trigger_pre_samples);
+                   s_processing_window_end_sample - s_trigger_pre_samples,
+                   esp_rom_crc32_le(0, (const uint8_t *) s_trigger_clip,
+                                    kClipSampleCount * sizeof(int16_t)));
         } else {
             ESP_LOGE(TAG, "Failed to collect contiguous trigger interval");
             trace_stage("CLIP_CANCELLED", s_trigger_sequence);

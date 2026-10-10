@@ -48,6 +48,7 @@ typedef struct {
     bool initialized;
     bool started;
     bool auto_reconnect;
+    bool using_ap_hint;
     char ap_ssid[WIFI_CREDENTIALS_MAX_SSID_LEN + 1];
 } wifi_station_t;
 

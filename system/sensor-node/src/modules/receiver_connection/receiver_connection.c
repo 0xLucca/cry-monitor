@@ -35,6 +35,10 @@ static const uint8_t RECEIVER_CLIP_ACK[] = {'C', 'M', 'O', '2'};
 struct receiver_upload_session {
     esp_tls_t *tls;
     bool used;
+    bool failed;
+    bool finished;
+    size_t expected_samples;
+    size_t sent_samples;
 };
 
 typedef struct __attribute__((packed)) {
@@ -549,7 +553,28 @@ esp_err_t receiver_connection_send_pcm2_prepared(
     char *error,
     size_t error_size)
 {
-    if (session == NULL || session->tls == NULL || samples == NULL || sample_count == 0 ||
+    if (samples == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ESP_RETURN_ON_ERROR(receiver_connection_begin_pcm2(
+        session, sample_rate, channels, bits_per_sample, sample_count, pre_trigger_samples,
+        trigger_score, trigger_threshold, inference_duration_us, sequence, error, error_size),
+        TAG, "Failed to start PCM2 upload");
+    ESP_RETURN_ON_ERROR(receiver_connection_write_pcm2(
+        session, samples, sample_count, error, error_size), TAG, "Failed to write PCM2 upload");
+    return receiver_connection_finish_pcm2(session, error, error_size);
+}
+
+esp_err_t receiver_connection_begin_pcm2(
+    receiver_upload_session_t *session,
+    uint32_t sample_rate, uint16_t channels, uint16_t bits_per_sample,
+    size_t sample_count, uint32_t pre_trigger_samples,
+    float trigger_score, float trigger_threshold,
+    uint32_t inference_duration_us, uint32_t sequence,
+    char *error, size_t error_size)
+{
+    if (session == NULL || session->tls == NULL || sample_count == 0 ||
+        sample_count > SIZE_MAX / sizeof(int16_t) ||
         sample_count > UINT32_MAX || pre_trigger_samples > sample_count) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -560,6 +585,7 @@ esp_err_t receiver_connection_send_pcm2_prepared(
     // The receiver consumes one clip per connection. Any partial write or lost
     // acknowledgment requires a fresh connection with the same clip metadata.
     session->used = true;
+    session->expected_samples = sample_count;
     pcm2_header_t header = {
         .magic = {'P', 'C', 'M', '2'},
         .sample_rate = sample_rate,
@@ -573,11 +599,53 @@ esp_err_t receiver_connection_send_pcm2_prepared(
         .sequence = sequence,
     };
 
-    esp_tls_t *tls = session->tls;
+    if (!tls_write_all(session->tls, &header, sizeof(header))) {
+        session->failed = true;
+        set_error(error, error_size, "TLS PCM header upload failed");
+        return ESP_FAIL;
+    }
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}
+
+esp_err_t receiver_connection_write_pcm2(
+    receiver_upload_session_t *session, const int16_t *samples, size_t sample_count,
+    char *error, size_t error_size)
+{
+    if (session == NULL || session->tls == NULL || samples == NULL || sample_count == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!session->used || session->failed || session->finished) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (sample_count > session->expected_samples - session->sent_samples) {
+        set_error(error, error_size, "PCM chunk exceeds the declared clip length");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!tls_write_all(session->tls, samples, sample_count * sizeof(*samples))) {
+        session->failed = true;
+        set_error(error, error_size, "TLS PCM chunk upload failed");
+        return ESP_FAIL;
+    }
+    session->sent_samples += sample_count;
+    set_error(error, error_size, NULL);
+    return ESP_OK;
+}
+
+esp_err_t receiver_connection_finish_pcm2(
+    receiver_upload_session_t *session, char *error, size_t error_size)
+{
+    if (session == NULL || session->tls == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!session->used || session->failed || session->finished ||
+        session->sent_samples != session->expected_samples) {
+        set_error(error, error_size, "PCM upload is incomplete or already consumed");
+        return ESP_ERR_INVALID_STATE;
+    }
+    session->finished = true;
     uint8_t acknowledgement[sizeof(RECEIVER_CLIP_ACK)] = {};
-    bool sent = tls_write_all(tls, &header, sizeof(header)) &&
-        tls_write_all(tls, samples, sample_count * sizeof(*samples)) &&
-        tls_read_exact(tls, acknowledgement, sizeof(acknowledgement)) &&
+    bool sent = tls_read_exact(session->tls, acknowledgement, sizeof(acknowledgement)) &&
         memcmp(acknowledgement, RECEIVER_CLIP_ACK, sizeof(acknowledgement)) == 0;
     if (!sent) {
         set_error(error, error_size, "TLS PCM upload failed");
