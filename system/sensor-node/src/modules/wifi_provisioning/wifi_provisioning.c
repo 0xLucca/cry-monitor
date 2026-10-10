@@ -5,13 +5,14 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 
 #include "modules/receiver_connection/receiver_connection.h"
 
 static const char *TAG = "wifi_provisioning";
 
-#define WIFI_PROVISIONING_AP_PASSWORD "sensornode-setup"
+#define WIFI_PROVISIONING_WINDOW_MS (15 * 60 * 1000)
 #define WIFI_PROVISIONING_BOOT_CONNECT_TIMEOUT_MS 30000
 #define WIFI_PROVISIONING_CONFIGURE_TIMEOUT_MS 20000
 #define WIFI_PROVISIONING_SCAN_CACHE_TICKS pdMS_TO_TICKS(15000)
@@ -80,11 +81,42 @@ static esp_err_t wifi_provisioning_schedule_reboot(wifi_provisioning_t *provisio
     return ESP_OK;
 }
 
+static void wifi_provisioning_expire_setup(void *arg)
+{
+    wifi_provisioning_t *provisioning = arg;
+    vTaskDelay(pdMS_TO_TICKS(WIFI_PROVISIONING_WINDOW_MS));
+    wifi_provisioning_lock(provisioning);
+    provisioning->setup_expired = true;
+    wifi_provisioning_unlock(provisioning);
+    // Let an in-flight validation finish; successful setup schedules a reboot.
+    while (true) {
+        wifi_provisioning_lock(provisioning);
+        bool busy = provisioning->connection_test_active;
+        if (!busy) {
+            provisioning->provisioning_active = false;
+        }
+        wifi_provisioning_unlock(provisioning);
+        if (!busy) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    provisioning_http_stop(&provisioning->http_server);
+    provisioning_dns_stop(&provisioning->dns_server);
+    wifi_station_stop_driver(&provisioning->station);
+    ESP_LOGW(TAG, "Setup window expired; reboot to retry. Stored credentials were preserved.");
+    vTaskDelete(NULL);
+}
+
 static esp_err_t wifi_provisioning_enter_mode(wifi_provisioning_t *provisioning)
 {
     esp_err_t result = ESP_OK;
 
     wifi_provisioning_lock(provisioning);
+    if (provisioning->setup_expired) {
+        wifi_provisioning_unlock(provisioning);
+        return ESP_ERR_TIMEOUT;
+    }
     if (provisioning->provisioning_active) {
         wifi_provisioning_unlock(provisioning);
         return ESP_OK;
@@ -94,11 +126,18 @@ static esp_err_t wifi_provisioning_enter_mode(wifi_provisioning_t *provisioning)
     ESP_RETURN_ON_ERROR(
         wifi_station_start_provisioning_ap(
             &provisioning->station,
-            WIFI_PROVISIONING_AP_PASSWORD,
+            provisioning->setup_password,
+            sizeof(provisioning->setup_password),
             provisioning->ap_ssid,
             sizeof(provisioning->ap_ssid)),
         TAG,
         "Failed to start provisioning SoftAP");
+
+    uint8_t token_bytes[16];
+    esp_fill_random(token_bytes, sizeof(token_bytes));
+    for (size_t index = 0; index < sizeof(token_bytes); ++index) {
+        snprintf(provisioning->setup_token + index * 2U, sizeof(provisioning->setup_token) - index * 2U, "%02x", token_bytes[index]);
+    }
 
     result = provisioning_dns_start(&provisioning->dns_server);
     if (result != ESP_OK) {
@@ -121,10 +160,13 @@ static esp_err_t wifi_provisioning_enter_mode(wifi_provisioning_t *provisioning)
         TAG,
         "Provisioning active on SSID '%s' with password '%s'",
         provisioning->ap_ssid,
-        WIFI_PROVISIONING_AP_PASSWORD);
-    ESP_LOGI(
-        TAG,
-        "Serial command 'wifi-reset' wipes saved Wi-Fi credentials; a physical button will replace this later");
+        provisioning->setup_password);
+    if (!provisioning->setup_expiry_task_started) {
+        ESP_RETURN_ON_FALSE(
+            xTaskCreate(wifi_provisioning_expire_setup, "setup_expiry", 3072, provisioning, 2, NULL) == pdPASS,
+            ESP_ERR_NO_MEM, TAG, "Failed to bound setup window");
+        provisioning->setup_expiry_task_started = true;
+    }
     return ESP_OK;
 }
 
@@ -427,7 +469,6 @@ esp_err_t wifi_provisioning_submit_credentials(
     if (provisioning == NULL || ssid == NULL || password == NULL || pairing_code == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-
     if (ssid[0] == '\0' ||
         strnlen(ssid, sizeof(credentials.ssid) + 1U) > WIFI_CREDENTIALS_MAX_SSID_LEN ||
         strnlen(password, sizeof(credentials.password) + 1U) > WIFI_CREDENTIALS_MAX_PASSWORD_LEN) {
@@ -454,7 +495,7 @@ esp_err_t wifi_provisioning_submit_credentials(
     }
 
     wifi_provisioning_lock(provisioning);
-    if (provisioning->connection_test_active) {
+    if (provisioning->setup_expired || !provisioning->provisioning_active || provisioning->connection_test_active) {
         wifi_provisioning_unlock(provisioning);
         wifi_provisioning_set_last_error(provisioning, "A Wi-Fi validation attempt is already in progress");
         return ESP_ERR_INVALID_STATE;

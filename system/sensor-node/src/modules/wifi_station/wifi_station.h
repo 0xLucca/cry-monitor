@@ -58,7 +58,8 @@ bool wifi_station_wait_until_connected(wifi_station_t *station, TickType_t timeo
 void wifi_station_disconnect(wifi_station_t *station);
 esp_err_t wifi_station_start_provisioning_ap(
     wifi_station_t *station,
-    const char *password,
+    char *password,
+    size_t password_size,
     char *ap_ssid_buffer,
     size_t ap_ssid_buffer_size);
 esp_err_t wifi_station_scan_networks(

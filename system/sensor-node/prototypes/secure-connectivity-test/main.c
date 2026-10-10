@@ -33,13 +33,9 @@ void app_main(void)
     rgb_led_set_pixel(0, 0, 0, 0);
 
     nvs_result = nvs_flash_init();
-    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_result = nvs_flash_init();
-    }
     ESP_ERROR_CHECK(nvs_result);
 
-    ESP_LOGW(TAG, "Laboratory prototype: setup AP uses the shared sensornode-setup password");
+    ESP_LOGW(TAG, "Laboratory prototype: setup uses a per-boot password from the trusted serial console");
     ESP_ERROR_CHECK(wifi_provisioning_init(&provisioning));
     ESP_ERROR_CHECK(provisioning_reset_button_start(&provisioning));
     ESP_ERROR_CHECK(wifi_provisioning_bootstrap(&provisioning, pdMS_TO_TICKS(30000), &wifi_ready));

@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -451,8 +453,8 @@ constexpr float kCaptureVerifyHighAcfLowTailMinCentroidHz = 650.0f;
 constexpr float kCaptureVerifyHighAcfLowTailMaxCentroidHz = 1200.0f;
 constexpr float kCaptureVerifyHighAcfLowTailCryBandRatio = 0.65f;
 
-constexpr const char *kWifiSsid = "";
-constexpr const char *kWifiPassword = "";
+constexpr const char *kWifiSsid = SENSOR_NODE_LAB_WIFI_SSID;
+constexpr const char *kWifiPassword = SENSOR_NODE_LAB_WIFI_PASSWORD;
 constexpr const char *kServerHost = "192.0.2.1";
 constexpr int kServerPort = 3333;
 

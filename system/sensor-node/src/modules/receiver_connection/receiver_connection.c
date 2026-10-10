@@ -11,12 +11,18 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
+#include "mbedtls/ssl.h"
 #include "mbedtls/ssl_ciphersuites.h"
 #include "mdns.h"
 
+#if !CONFIG_MBEDTLS_SSL_PROTO_TLS1_3 || !CONFIG_MBEDTLS_SSL_TLS1_3_KEXM_PSK_EPHEMERAL || \
+    CONFIG_MBEDTLS_SSL_TLS1_3_KEXM_PSK || CONFIG_MBEDTLS_SSL_EARLY_DATA
+#error "Receiver transport requires TLS 1.3 PSK with ephemeral exchange and no early data"
+#endif
+
 static const char *TAG = "receiver_connection";
 static const int RECEIVER_CIPHERSUITES[] = {
-    MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+    MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
     0,
 };
 
@@ -95,7 +101,7 @@ static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const c
         .timeout_ms = 7000,
         .psk_hint_key = &psk,
         .ciphersuites_list = RECEIVER_CIPHERSUITES,
-        .tls_version = ESP_TLS_VER_TLS_1_2,
+        .tls_version = ESP_TLS_VER_TLS_1_3,
     };
 
     ESP_LOGI(
@@ -121,6 +127,9 @@ static esp_tls_t *connect_tls(const receiver_credentials_t *credentials, const c
         esp_tls_conn_destroy(tls);
         return NULL;
     }
+    mbedtls_ssl_context *ssl = esp_tls_get_ssl_context(tls);
+    ESP_LOGI(TAG, "TLS ready version=%s ciphersuite=%s",
+        mbedtls_ssl_get_version(ssl), mbedtls_ssl_get_ciphersuite(ssl));
     return tls;
 }
 

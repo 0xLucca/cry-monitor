@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -92,8 +94,8 @@ constexpr size_t kPowerTaskStackBytes = 4096;
 #endif
 
 #if !SENSOR_NODE_SECURE_CONNECTIVITY
-constexpr const char *kWifiSsid = "";
-constexpr const char *kWifiPassword = "";
+constexpr const char *kWifiSsid = SENSOR_NODE_LAB_WIFI_SSID;
+constexpr const char *kWifiPassword = SENSOR_NODE_LAB_WIFI_PASSWORD;
 constexpr const char *kServerHost = "192.0.2.1";
 constexpr int kServerPort = 3333;
 constexpr EventBits_t kWifiConnectedBit = BIT0;
@@ -1236,10 +1238,6 @@ extern "C" void app_main(void)
 #if SENSOR_NODE_SECURE_CONNECTIVITY
     bool configured = false;
     esp_err_t nvs_result = nvs_flash_init();
-    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_result = nvs_flash_init();
-    }
     ESP_ERROR_CHECK(nvs_result);
 
     rgb_led_init(kStatusLedGpio, 1);

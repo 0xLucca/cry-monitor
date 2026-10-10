@@ -139,3 +139,11 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-Wno-error>
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-error>
 )
+
+if(SENSOR_NODE_APP STREQUAL "security-setup-test")
+    target_link_options(${COMPONENT_LIB} INTERFACE
+        "LINKER:--wrap=wifi_credentials_load"
+        "LINKER:--wrap=wifi_credentials_save"
+        "LINKER:--wrap=receiver_credentials_save"
+    )
+endif()

@@ -43,6 +43,10 @@ typedef struct wifi_provisioning {
     bool connection_test_active;
     bool receiver_validation_active;
     receiver_credentials_t receiver_credentials;
+    bool setup_expiry_task_started;
+    bool setup_expired;
+    char setup_password[17];
+    char setup_token[33];
     char ap_ssid[WIFI_CREDENTIALS_MAX_SSID_LEN + 1];
     char last_error[96];
 } wifi_provisioning_t;

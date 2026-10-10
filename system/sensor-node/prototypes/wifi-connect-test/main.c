@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,12 +14,9 @@
 #include "nvs_flash.h"
 
 static const char *TAG = "wifi_connect_test";
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD ""
-#endif
+
+#define WIFI_SSID SENSOR_NODE_LAB_WIFI_SSID
+#define WIFI_PASSWORD SENSOR_NODE_LAB_WIFI_PASSWORD
 
 #define WIFI_CONNECTED_BIT BIT0
 
@@ -204,10 +203,6 @@ void app_main(void)
     print_status("STARTING");
 
     nvs_result = nvs_flash_init();
-    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_result = nvs_flash_init();
-    }
     ESP_ERROR_CHECK(nvs_result);
 
     ESP_LOGI(TAG, "Starting Wi-Fi connectivity test");

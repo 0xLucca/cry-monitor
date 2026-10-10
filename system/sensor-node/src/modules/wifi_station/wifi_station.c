@@ -6,6 +6,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_mac.h"
 
 static const char *TAG = "wifi_station";
@@ -198,7 +199,7 @@ esp_err_t wifi_station_connect(wifi_station_t *station, const wifi_credentials_t
         return ESP_ERR_INVALID_ARG;
     }
 
-    memcpy(wifi_cfg.sta.ssid, credentials->ssid, strlen(credentials->ssid) + 1U);
+    memcpy(wifi_cfg.sta.ssid, credentials->ssid, strlen(credentials->ssid));
     memcpy(wifi_cfg.sta.password, credentials->password, strlen(credentials->password) + 1U);
 
     station->auto_reconnect = true;
@@ -268,7 +269,8 @@ void wifi_station_disconnect(wifi_station_t *station)
 
 esp_err_t wifi_station_start_provisioning_ap(
     wifi_station_t *station,
-    const char *password,
+    char *password,
+    size_t password_size,
     char *ap_ssid_buffer,
     size_t ap_ssid_buffer_size)
 {
@@ -284,8 +286,19 @@ esp_err_t wifi_station_start_provisioning_ap(
         },
     };
 
-    if (station == NULL || password == NULL || ap_ssid_buffer == NULL || ap_ssid_buffer_size == 0) {
+    if (station == NULL || password == NULL || password_size < 17 || ap_ssid_buffer == NULL || ap_ssid_buffer_size == 0) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    if (password[0] == '\0') {
+        // Start the radio before drawing entropy; do not open an unconfigured AP.
+        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Failed to start setup entropy source");
+        ESP_RETURN_ON_ERROR(wifi_station_ensure_started(station), TAG, "Failed to start Wi-Fi");
+        uint8_t random_bytes[8];
+        esp_fill_random(random_bytes, sizeof(random_bytes));
+        for (size_t index = 0; index < sizeof(random_bytes); ++index) {
+            snprintf(password + index * 2U, password_size - index * 2U, "%02x", random_bytes[index]);
+        }
     }
 
     ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "Failed to read Wi-Fi MAC");

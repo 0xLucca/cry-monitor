@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -41,12 +43,9 @@ static const char *TAG = "audio_rerecord";
 #define RGB_LED_GPIO 48
 #define RGB_LED_COUNT 1
 #define RECORDING_LED_BRIGHTNESS 24
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD ""
-#endif
+
+#define WIFI_SSID SENSOR_NODE_LAB_WIFI_SSID
+#define WIFI_PASSWORD SENSOR_NODE_LAB_WIFI_PASSWORD
 
 typedef struct __attribute__((packed)) {
     char magic[4];

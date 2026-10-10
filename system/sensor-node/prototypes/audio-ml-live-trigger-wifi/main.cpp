@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -51,8 +53,8 @@ constexpr int kRefractoryPeriodMs = 4000;
 constexpr float kTriggerThreshold = MODEL_RUNNER_RECOMMENDED_THRESHOLD;
 constexpr int kTriggerConsecutiveWindows = 2;
 
-constexpr const char *kWifiSsid = "";
-constexpr const char *kWifiPassword = "";
+constexpr const char *kWifiSsid = SENSOR_NODE_LAB_WIFI_SSID;
+constexpr const char *kWifiPassword = SENSOR_NODE_LAB_WIFI_PASSWORD;
 constexpr const char *kServerHost = "192.0.2.1";
 constexpr int kServerPort = 3333;
 

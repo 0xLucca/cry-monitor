@@ -1,3 +1,5 @@
+#include "lab_wifi_config.h"
+
 #include <errno.h>
 #include <inttypes.h>
 #include <netdb.h>
@@ -36,12 +38,9 @@ static const char *TAG = "audio_wifi_capture";
 #define RGB_LED_GPIO 48
 #define RGB_LED_COUNT 1
 #define RECORDING_LED_BRIGHTNESS 24
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD ""
-#endif
+
+#define WIFI_SSID SENSOR_NODE_LAB_WIFI_SSID
+#define WIFI_PASSWORD SENSOR_NODE_LAB_WIFI_PASSWORD
 #ifndef SERVER_HOST
 #define SERVER_HOST "127.0.0.1"
 #endif
@@ -328,10 +327,6 @@ void app_main(void)
     init_led();
 
     nvs_result = nvs_flash_init();
-    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_result = nvs_flash_init();
-    }
     ESP_ERROR_CHECK(nvs_result);
 
     ESP_LOGI(TAG, "Starting one-shot PCM Wi-Fi capture prototype");
