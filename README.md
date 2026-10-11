@@ -16,3 +16,17 @@ Select an experiment from the repository root with `system/sensor-node/scripts/p
 [Set up the Raspberry Pi receiver and Home Assistant](system/automation/deployment/README.md).
 
 [Repeat the INA219 current comparison](system/sensor-node/prototypes/ina219-power-monitor/README.md).
+
+## Local checks
+
+Run these commands from the repository root. Install the Python dependencies for each component in its own environment. The trigger tests use pytest. The receiver graph-parity tests also use onnx.
+
+```sh
+(cd ml/esp32_trigger_model && python -m pytest -q tests)
+python -m unittest discover -s ml/raspberry_detection_model/tests
+python -m unittest discover -s system/automation/deployment/tests
+python system/sensor-node/tests/run_wifi_station_test.py
+python system/sensor-node/tests/run_receiver_pairing_test.py
+```
+
+The acoustic class names describe learned sound patterns. They do not establish the cause of an infant's cry.

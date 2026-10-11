@@ -23,5 +23,6 @@ with tempfile.TemporaryDirectory() as temporary:
         str(root / "tests/wifi_station_test.c"), "-o", str(executable),
     ], check=True)
     for scenario in ("deep-sleep", "fallback", "fallback-errors", "changed-network",
-                     "maximum-ssid", "stop", "invalid-input", "unsuccessful-ap"):
+                     "maximum-ssid", "stop", "invalid-input", "unsuccessful-ap",
+                     "fixed-setup-password"):
         subprocess.run([str(executable), scenario], check=True)

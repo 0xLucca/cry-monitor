@@ -12,6 +12,7 @@
 
 static const char *TAG = "wifi_provisioning";
 
+#define WIFI_PROVISIONING_AP_PASSWORD "sensornode-setup"
 #define WIFI_PROVISIONING_WINDOW_MS (15 * 60 * 1000)
 #define WIFI_PROVISIONING_BOOT_CONNECT_TIMEOUT_MS 30000
 #define WIFI_PROVISIONING_CONFIGURE_TIMEOUT_MS 20000
@@ -158,9 +159,8 @@ static esp_err_t wifi_provisioning_enter_mode(wifi_provisioning_t *provisioning)
 
     ESP_LOGI(
         TAG,
-        "Provisioning active on SSID '%s' with password '%s'",
-        provisioning->ap_ssid,
-        provisioning->setup_password);
+        "Provisioning active on SSID '%s' at http://192.168.4.1",
+        provisioning->ap_ssid);
     if (!provisioning->setup_expiry_task_started) {
         ESP_RETURN_ON_FALSE(
             xTaskCreate(wifi_provisioning_expire_setup, "setup_expiry", 3072, provisioning, 2, NULL) == pdPASS,
@@ -310,6 +310,7 @@ esp_err_t wifi_provisioning_init_state(wifi_provisioning_t *provisioning)
     }
 
     memset(provisioning, 0, sizeof(*provisioning));
+    snprintf(provisioning->setup_password, sizeof(provisioning->setup_password), "%s", WIFI_PROVISIONING_AP_PASSWORD);
     ESP_RETURN_ON_ERROR(
         receiver_credentials_run_golden_self_test(),
         TAG,

@@ -21,3 +21,5 @@ The earlier `audio-ml-trigger` frontend prototype also includes a synthetic fixt
 Build `audio-dsp-cascade-trigger-wifi`. For a host-only run, use `python audio-dsp-cascade-trigger-wifi/evaluate_wavs.py /path/to/test-wavs`. On hardware, play the same WAVs and capture the timestamped trigger decisions with `log_serial_with_timestamps.py` in the prototype directory. Keep the playback level, distance, and sample set fixed when comparing trigger variants.
 
 The [power experiment](ina219-power-monitor/README.md) uses the same audio schedule for both firmware modes.
+
+The early Wi-Fi capture and rerecording prototypes read `SENSOR_NODE_LAB_WIFI_SSID` and `SENSOR_NODE_LAB_WIFI_PASSWORD` at build time. Supply these as quoted C string definitions through local PlatformIO build flags. The production sensor uses the setup portal.

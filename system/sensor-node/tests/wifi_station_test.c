@@ -7,6 +7,8 @@
 static esp_event_handler_t s_handler;
 static void *s_handler_arg;
 static wifi_config_t s_config;
+static wifi_config_t s_setup_config;
+static unsigned s_random_calls;
 static wifi_ap_record_t s_ap;
 static bool s_ap_available;
 static bool s_radio_started;
@@ -60,6 +62,10 @@ esp_err_t esp_wifi_disconnect(void) { return ESP_OK; }
 esp_err_t esp_wifi_connect(void) { assert(s_radio_started); ++s_connect_calls; return s_connect_error; }
 esp_err_t esp_wifi_set_config(wifi_interface_t interface, wifi_config_t *config)
 {
+    if (interface == WIFI_IF_AP) {
+        s_setup_config = *config;
+        return ESP_OK;
+    }
     assert(interface == WIFI_IF_STA);
     ++s_config_calls;
     if (s_set_config_error != ESP_OK) { return s_set_config_error; }
@@ -81,7 +87,7 @@ esp_err_t esp_wifi_scan_get_ap_records(uint16_t *count, wifi_ap_record_t *record
 { (void) records; *count = 0; return ESP_OK; }
 esp_err_t esp_read_mac(uint8_t *mac, int interface)
 { (void) interface; memcpy(mac, s_first_bssid, 6); return ESP_OK; }
-void esp_fill_random(void *buffer, size_t size) { memset(buffer, 0xab, size); }
+void esp_fill_random(void *buffer, size_t size) { ++s_random_calls; memset(buffer, 0xab, size); }
 
 static void disconnected(wifi_err_reason_t reason)
 {
@@ -216,6 +222,20 @@ int main(int argc, char **argv)
         assert(s_connect_calls == calls);
         connect_new_station(&station);
         assert_hint(s_first_bssid, 7); // Intentional shutdown preserves the useful hint.
+    } else if (strcmp(argv[1], "fixed-setup-password") == 0) {
+        char password[17] = "sensornode-setup";
+        char ssid[33] = {0};
+        assert(wifi_station_init(&station) == ESP_OK);
+        assert(wifi_station_start_provisioning_ap(&station, password, sizeof(password), ssid, sizeof(ssid)) == ESP_OK);
+        assert(strcmp((const char *) s_setup_config.ap.password, "sensornode-setup") == 0);
+        assert(strcmp((const char *) s_setup_config.ap.ssid, ssid) == 0);
+        assert(s_setup_config.ap.authmode == WIFI_AUTH_WPA2_PSK);
+        assert(station.status.provisioning_ap_active);
+        assert(s_random_calls == 0);
+        wifi_station_stop_driver(&station);
+        assert(wifi_station_start_provisioning_ap(&station, password, sizeof(password), ssid, sizeof(ssid)) == ESP_OK);
+        assert(strcmp((const char *) s_setup_config.ap.password, "sensornode-setup") == 0);
+        assert(s_random_calls == 0);
     } else if (strcmp(argv[1], "invalid-input") == 0) {
         assert(wifi_station_init(&station) == ESP_OK);
         assert(wifi_station_connect(NULL, &s_credentials) == ESP_ERR_INVALID_ARG);

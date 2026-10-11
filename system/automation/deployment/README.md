@@ -12,4 +12,4 @@ docker compose ps
 
 The initializer creates the credentials and state for the stack. Preserve the mounted data and secrets on restart. Use the supplied Home Assistant automations with the configured MQTT broker.
 
-Generate a single-use receiver pairing code with `docker compose exec -T tls-gateway python3 /opt/pairing.py new-code`. Open the sensor's temporary setup access point and enter the household Wi-Fi credentials and pairing code in its portal. Leave the receiver running during enrollment.
+Generate a single-use receiver pairing code with `docker compose exec -T tls-gateway python3 /opt/pairing.py new-code`. Join `SensorNode-Setup-XXXX` with the setup password `sensornode-setup`. Open `http://192.168.4.1` on that network and enter the household Wi-Fi credentials and the pairing code. Leave the receiver running during enrollment.
