@@ -17,6 +17,8 @@ Select an experiment from the repository root with `system/sensor-node/scripts/p
 
 [Repeat the INA219 current comparison](system/sensor-node/prototypes/ina219-power-monitor/README.md).
 
+[Run the acoustic end-to-end test](system/automation/deployment/tests/README.md) to play a cry through a selected speaker and verify ESP32 detection, Pi processing and MQTT delivery.
+
 ## Local checks
 
 Run these commands from the repository root. Install the Python dependencies for each component in its own environment. The trigger tests use pytest. The receiver graph-parity tests also use onnx.
