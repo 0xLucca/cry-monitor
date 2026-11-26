@@ -1,23 +1,22 @@
 # Cry Monitor
 
-An ESP32-S3 monitors an I²S microphone for candidate cries. A Raspberry Pi runs the second-stage detector on the audio, classifies confirmed cries into five acoustic patterns, and publishes episode events to Home Assistant over MQTT. Build the firmware with PlatformIO and the Espressif ESP-IDF framework.
+The ESP32-S3 listens for possible cries. A Linux computer confirms and classifies them, then sends episode events to Home Assistant over MQTT.
 
-```sh
-cd system/sensor-node
-pio run
-```
+## Set up the system
 
-Select an experiment from the repository root with `system/sensor-node/scripts/pio-app.sh APP run`. The default ESP32-S3 microphone wiring uses GPIO4 for BCLK, GPIO5 for WS, and GPIO6 for data.
+Use a 64-bit Linux computer and an ESP32-S3 with 16 MB flash and octal PSRAM. The sensor needs a 3.3 V I²S microphone, an active-low sound comparator and 2.4 GHz Wi-Fi on the same network as the Linux computer. The setup examples use Ubuntu commands.
+
+1. [Start the receiver and Home Assistant on Linux](system/automation/deployment/README.md).
+2. [Wire and flash the ESP32-S3](system/sensor-node/README.md).
+3. [Choose Wi-Fi and pair the ESP32 in its setup portal](system/sensor-node/README.md#enroll-the-sensor).
+4. [Connect Home Assistant to MQTT and set up phone alerts](system/automation/deployment/README.md#configure-home-assistant).
+5. [Play a cry sample and verify the event](system/automation/deployment/README.md#verify-the-complete-path), or [run the automated acoustic test from a Mac](system/automation/deployment/tests/README.md).
 
 [Train and export the models](ml/README.md).
 
 [Repeat the firmware and audio experiments](system/sensor-node/prototypes/README.md).
 
-[Set up the Raspberry Pi receiver and Home Assistant](system/automation/deployment/README.md).
-
 [Repeat the INA219 current comparison](system/sensor-node/prototypes/ina219-power-monitor/README.md).
-
-[Run the acoustic end-to-end test](system/automation/deployment/tests/README.md) to play a cry through a selected speaker and verify ESP32 detection, Pi processing and MQTT delivery.
 
 ## Local checks
 

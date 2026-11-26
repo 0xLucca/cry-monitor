@@ -138,6 +138,7 @@ services:
       tls-gateway:
         condition: service_started
     environment:
+      CRY_RECEIVER_BIND_ADDRESS: ${CRY_RECEIVER_BIND_ADDRESS:-0.0.0.0}
       CRY_RECEIVER_PORT: ${CRY_RECEIVER_PORT:-3333}
       CRY_PAIRING_PORT: ${CRY_PAIRING_PORT:-3334}
       CRY_MDNS_INTERFACE: ${CRY_MDNS_INTERFACE:-}
@@ -153,6 +154,8 @@ services:
     depends_on:
       mosquitto:
         condition: service_healthy
+    ports:
+      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_PORT:-8123}:8123"
     networks: [automation, web]
     mem_limit: ${HOME_ASSISTANT_MEMORY_LIMIT:-1g}
     pids_limit: 256
@@ -175,27 +178,6 @@ services:
       timeout: 5s
       retries: 12
       start_period: 60s
-
-  https-gateway:
-    <<: *restricted
-    build:
-      context: ../../..
-      dockerfile: system/automation/deployment/docker/tls-gateway/Dockerfile
-    command: [stunnel, /etc/stunnel/homeassistant.conf]
-    restart: unless-stopped
-    depends_on:
-      homeassistant:
-        condition: service_started
-    ports:
-      - "${HOME_ASSISTANT_BIND_ADDRESS:-0.0.0.0}:${HOME_ASSISTANT_HTTPS_PORT:-8443}:8443"
-    volumes:
-      - ${HOME_ASSISTANT_TLS_DIR:-./data/homeassistant-tls}:/run/homeassistant-tls:ro
-    networks: [web]
-    tmpfs: [/tmp:size=16m, /var/run/stunnel]
-    mem_limit: 64m
-    pids_limit: 64
-    ulimits:
-      nofile: {soft: 256, hard: 256}
 
 networks:
   ingestion: {}

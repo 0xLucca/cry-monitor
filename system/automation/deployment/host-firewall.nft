@@ -1,11 +1,11 @@
-# Review interface, subnet, and published ports before applying on the Pi.
-# This independent table preserves Docker's own rules. The Pi is not a router.
-define lan_interface = "wlan0"
+# Set the interface, LAN subnet and published ports for your Linux host before applying.
+# This table works alongside Docker rules. The subnet below is a documentation example.
+define lan_interface = "LAN_INTERFACE"
 define lan_network = 192.0.2.0/24
 define receiver_port = 3333
 define pairing_port = 3334
-define homeassistant_port = 8443
-define homeassistant_target_port = 8443
+define homeassistant_port = 8123
+define homeassistant_target_port = 8123
 
 table inet cry_monitor {
     chain input {

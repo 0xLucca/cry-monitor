@@ -43,10 +43,10 @@ def suitable_addresses(interface_override: str) -> list[bytes]:
     return sorted(set(addresses))
 
 
-def wait_for_gateway(port: int) -> None:
+def wait_for_gateway(host: str, port: int) -> None:
     while not stopping:
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
+            with socket.create_connection((host, port), timeout=1):
                 return
         except OSError:
             time.sleep(1)
@@ -63,11 +63,15 @@ def main() -> int:
         raise ValueError("Receiver and pairing ports must be distinct valid TCP ports")
     interface_override = os.environ.get("CRY_MDNS_INTERFACE", "").strip()
     addresses = suitable_addresses(interface_override)
+    bind_address = ipaddress.IPv4Address(os.environ.get("CRY_RECEIVER_BIND_ADDRESS", "0.0.0.0"))
+    if not bind_address.is_unspecified:
+        addresses = [address for address in addresses if address == bind_address.packed]
     if not addresses:
-        print("No suitable IPv4 LAN interface found for mDNS advertisement", file=sys.stderr)
+        print("No IPv4 LAN address matches the receiver bind address and mDNS interface", file=sys.stderr)
         return 1
 
-    wait_for_gateway(port)
+    gateway_host = "127.0.0.1" if bind_address.is_unspecified else str(bind_address)
+    wait_for_gateway(gateway_host, port)
     if stopping:
         return 0
 

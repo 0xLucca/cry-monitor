@@ -10,6 +10,7 @@ __pycache__/
 .DS_Store
 .env
 .env.local
+/system/automation/deployment/compose.override.yaml
 # Audio, experimental output, and training products
 *.wav
 *.flac

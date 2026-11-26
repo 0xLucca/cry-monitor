@@ -1,6 +1,6 @@
 - id: cry_monitor_local_notification
   alias: Cry monitor - local caregiver notification
-  description: Notify both local caregivers once for each confirmed cry episode.
+  description: Notify the configured caregiver once for each confirmed cry episode.
   mode: queued
   max: 10
   trigger:
@@ -22,21 +22,7 @@
           {{ event.cry_type.label | default('unknown') | replace('_', ' ') }}
         type_confidence: >-
           {{ (event.cry_type.confidence | default(0) | float * 100) | round(0) }}
-    - action: notify.mobile_app_iphone_de_luca
-      data:
-        title: Cry detected
-        message: >-
-          {% if accepted_type %}
-          A cry was confirmed. Possible context: {{ type_label }}
-          ({{ type_confidence }}% confidence, informational only).
-          {% else %}
-          A cry was confirmed. The context classifier abstained.
-          {% endif %}
-        data:
-          tag: "{{ event.event_id }}"
-          push:
-            interruption-level: time-sensitive
-    - action: notify.mobile_app_iphone_de_emanuel
+    - action: notify.mobile_app_your_phone
       data:
         title: Cry detected
         message: >-
