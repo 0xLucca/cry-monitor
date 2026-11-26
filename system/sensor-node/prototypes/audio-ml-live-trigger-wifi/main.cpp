@@ -55,7 +55,7 @@ constexpr int kTriggerConsecutiveWindows = 2;
 
 constexpr const char *kWifiSsid = SENSOR_NODE_LAB_WIFI_SSID;
 constexpr const char *kWifiPassword = SENSOR_NODE_LAB_WIFI_PASSWORD;
-constexpr const char *kServerHost = "192.0.2.1";
+constexpr const char *kServerHost = SENSOR_NODE_LAB_RECEIVER_HOST;
 constexpr int kServerPort = 3333;
 
 constexpr EventBits_t kWifiConnectedBit = BIT0;
