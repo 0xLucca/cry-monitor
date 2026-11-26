@@ -1,20 +1,39 @@
 # Model training
 
-Use Python 3.11 in a virtual environment. Supply the training audio separately and keep generated files outside the source tree.
+The repository includes the exports used by the firmware and the receiver. Use these notebooks when you want to reproduce or update the models. Supply the training audio separately.
+
+Use Python 3.11 in a virtual environment for local dataset preparation. The notebooks use `MyDrive/cry-monitor` as their example workspace. Set the Drive paths in each notebook to match where you keep the inputs.
 
 ## ESP32 trigger
 
-From `ml/esp32_trigger_model`, install `requirements.txt`. Configure the dataset path and output directory in a local copy of a YAML file from `configs/`. Train with `python train.py --config /path/to/config.yaml`. Export the saved Keras model with `python export_tflite.py --config /path/to/config.yaml --model /path/to/model.keras`.
+Use the [ESP32 cry detection notebook](esp32_trigger_model/train_trigger.ipynb) on a Colab GPU runtime with Python 3.12. Set the path to the source audio, then run the cells in order. The notebook builds the grouped V2 dataset, trains V2, mines hard negatives, and fine-tunes V3 from the V2 checkpoint. It saves the V3 manifest, int8 TFLite model, and firmware header in the run folder. [Colab runtime versions](https://research.google.com/colaboratory/runtime-version-faq.html).
 
-For the final trigger, prepare source-disjoint splits with `build_fixed_dataset.py`. Use `mine_hard_negatives.py` and `build_hard_negative_dataset.py` to prepare the fine-tuning set. The V2 and V3 notebooks show the sequence, including representative samples for int8 calibration. The firmware embeds the V3 export.
+To train from the command line, install `requirements.txt` from `ml/esp32_trigger_model` and run `python train.py --config /path/to/config.yaml`. In your config, set the manifest and output paths. For V3, set `initial_model_path` to the V2 checkpoint. Relative paths are resolved from the directory where you run the command.
 
-## Raspberry Pi detector
+## Receiver detector
 
-From `ml/raspberry_detection_model`, install `requirements-colab.txt` and obtain the EfficientAT source and pretrained weights specified by the training notebook. Use the dataset preparation script for the selected configuration. Run `python train_efficientat_detector.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. The `raspberry_pi/` directory contains the ONNX Runtime inference entry point and its runtime requirements.
+The [receiver cry detection notebook](raspberry_detection_model/colab/train_detector.ipynb) trains and exports EfficientAT Binary V2. From `ml/raspberry_detection_model`, install `requirements-colab.txt` and prepare the uploads.
+
+```sh
+python download_hard_negative_sources.py
+python prepare_binary_dataset_v2.py --v3-manifest /path/to/dataset_manifest.csv
+python build_colab_uploads_v2.py
+```
+
+The dataset builder uses the ESP32 V3 manifest and its original audio files. It also uses the Donate-a-Cry inputs from `../raspberry_classification_model/prepare_yamnet_e1_dataset.py`. Use `prepare_binary_dataset_v2.py --help` to set input paths. Copy the two ZIP files and `upload_manifest_v2.json` from `uploads/` to the notebook's Drive upload folder.
 
 ## Cry-type classifier
 
-From `ml/raspberry_classification_model`, install `requirements-efficientat-colab.txt`. Supply labeled audio, build the split manifests with the matching `prepare_cry_type_*.py` script, and run `python train_efficientat_type_classifier.py --dataset-root DATASET --config CONFIG --efficientat-root EFFICIENTAT --output-root OUTPUT`. Pass the matching JSON file from `configs/` to each trainer. The runtime label map fixes the output class order.
+The [receiver cry classification notebook](raspberry_classification_model/colab/train_classifier.ipynb) trains and exports EfficientAT Double-Tier V3. From `ml/raspberry_classification_model`, install `requirements-efficientat-colab.txt` and prepare the uploads.
+
+```sh
+python prepare_cry_type_dbl_tier12_v3.py
+python build_cry_type_v3_uploads.py
+```
+
+Use `prepare_cry_type_dbl_tier12_v3.py --help` to set the labeled audio, microphone recordings, and background audio paths. Copy the two ZIP files and `cry_type_upload_manifest_v3.json` from `uploads/` to the notebook's Drive upload folder. The export includes the label map that fixes the output class order.
+
+## Receiver runtime
 
 For a portable runtime archive, run `python ml/raspberry_detection_model/build_raspberry_runtime.py --output-root /tmp/cry-monitor-runtime` from the repository root with `onnx` installed. Extract the archive and run `python run_cry_detector.py --self-test` in its package directory.
 

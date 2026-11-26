@@ -1,7 +1,7 @@
 seed: 42
 
 data:
-  manifest_path: /content/esp32_trigger_dataset_fixed_v3_hard_negatives/manifests/manifest.csv
+  manifest_path: ./data/esp32_trigger_dataset_fixed_v3_hard_negatives/manifests/manifest.csv
   sample_rate_hz: 16000
   clip_duration_s: 1.0
   window_hop_s: 0.25
@@ -39,10 +39,10 @@ training:
   class_weighting: none
   sample_weighting: manifest
   file_aggregation: linear_softmax
-  initial_model_path: /content/drive/MyDrive/cry-monitor/ml/esp32_trigger_model/artifacts/fixed_v2_ds_cnn_1s_shuffled/best_model.keras
+  initial_model_path: ./artifacts/fixed_v2_ds_cnn_1s_shuffled/best_model.keras
 
 export:
-  output_dir: /content/drive/MyDrive/cry-monitor/ml/esp32_trigger_model/artifacts/fixed_v3_hard_negative_finetune
+  output_dir: ./artifacts/fixed_v3_hard_negative_finetune
   representative_samples: 256
   tflite_float_name: cry_trigger_float32.tflite
   tflite_int8_name: cry_trigger_int8.tflite
