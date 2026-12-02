@@ -667,7 +667,7 @@ diagnoses.
     (output_root / "DATASET_CARD.md").write_text(text, encoding="utf-8")
 
 
-def build(args: argparse.Namespace) -> dict[str, Any]:
+def build(args: argparse.Namespace, *, donate_only: bool = False) -> dict[str, Any]:
     output_root: Path = args.output_root
     if (output_root / "manifest.csv").exists():
         raise FileExistsError(
@@ -682,6 +682,11 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         args.donate_rerecorded_root,
         args.seed,
     )
+    if donate_only:
+        writer.normalize_parent_weights()
+        write_manifest(output_root / "manifest.csv", writer.records)
+        return donate
+
     dbl = add_infantcry_dbl(writer, args.dbl_root, args.donate_root)
     binary = add_binary_auxiliary(writer, args.esp_manifest)
     writer.normalize_parent_weights()
@@ -763,11 +768,19 @@ def main() -> None:
     )
     parser.add_argument("--dbl-root", type=Path, default=defaults["dbl_root"])
     parser.add_argument("--esp-manifest", type=Path, default=defaults["esp_manifest"])
-    parser.add_argument("--output-root", type=Path, default=defaults["output_root"])
+    parser.add_argument(
+        "--donate-only", action="store_true",
+        help="Prepare only the Donate-a-Cry inputs for the receiver detector.",
+    )
+    parser.add_argument("--output-root", type=Path)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.output_root is None:
+        args.output_root = defaults["output_root"]
+        if args.donate_only:
+            args.output_root = args.output_root.with_name("donateacry_prepared")
 
-    summary = build(args)
+    summary = build(args, donate_only=args.donate_only)
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 

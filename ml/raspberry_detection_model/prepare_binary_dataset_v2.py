@@ -67,6 +67,12 @@ MANIFEST_FIELDS = [
     "prepared_sha256",
 ]
 
+DEFAULT_DATASETS_ROOT = Path(__file__).resolve().parents[1] / "datasets"
+LOCAL_NEGATIVE_DIRS = {
+    "esc50": "ESC-50",
+    "urbansound8k": "UrbanSound8K",
+    "target_mic_rerecorded_noncry": "esp32_trigger_dataset_rerecorded_mic_noncry_random_run/non_cry",
+}
 LOCAL_NEGATIVE_CAPS = {
     "urbansound8k": {"train": 2000, "val": 400, "test": 400},
     "target_mic_rerecorded_noncry": {"train": 1500, "val": 350, "test": 350},
@@ -660,39 +666,50 @@ def add_icsd_weak(
             )
 
 
-def add_local_negatives(builder: DatasetBuilder, v3_manifest: Path) -> None:
+def add_local_negatives(
+    builder: DatasetBuilder, v3_manifest: Path, datasets_root: Path | None = None
+) -> None:
     with v3_manifest.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     by_source_path: dict[tuple[str, str], dict[str, str]] = {}
     for row in rows:
         if row["source_name"] not in LOCAL_NEGATIVE_CAPS:
             continue
-        key = (row["source_name"], row["original_path"])
+        key = (row["source_name"], row["source_relpath"])
         existing = by_source_path.setdefault(key, row)
         if existing["split"] != row["split"] or existing["group_id"] != row["group_id"]:
             raise ValueError(f"Inconsistent source grouping for {key}")
+    corpus_root = datasets_root or DEFAULT_DATASETS_ROOT
     grouped: defaultdict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
-    for (source_name, _), row in by_source_path.items():
-        source_path = Path(row["original_path"])
-        if not source_path.is_file() or sf.info(source_path).duration < 2.0:
-            continue
-        grouped[(source_name, row["split"])].append(row)
+    for (source_name, relative_path), row in by_source_path.items():
+        source_path = corpus_root / LOCAL_NEGATIVE_DIRS[source_name] / relative_path
+        if not source_path.is_file():
+            # Older manifests may still point to a local copy outside ml/datasets.
+            original = Path(row.get("original_path", ""))
+            if datasets_root is not None or not original.is_file():
+                raise FileNotFoundError(
+                    f"Missing {source_name} recording {source_path} from {v3_manifest}"
+                )
+            source_path = original
+        if sf.info(source_path).duration >= 2.0:
+            row["local_path"] = str(source_path)
+            grouped[(source_name, row["split"])].append(row)
     selected = []
     for (source_name, split), source_rows in grouped.items():
         source_rows.sort(
             key=lambda row: stable_rank(
-                "local-negative", source_name, row["group_id"], row["original_path"]
+                "local-negative", source_name, row["group_id"], row["source_relpath"]
             )
         )
         selected.extend(source_rows[: LOCAL_NEGATIVE_CAPS[source_name][split]])
     for index, row in enumerate(selected, start=1):
-        source_path = Path(row["original_path"])
+        source_path = Path(row["local_path"])
         waveform = read_mono(source_path)
         if len(waveform) < STRONG_SAMPLES:
             continue
         span = len(waveform) - STRONG_SAMPLES
         fraction = int(
-            stable_rank("local-crop", row["source_name"], row["original_path"])[:8],
+            stable_rank("local-crop", row["source_name"], row["source_relpath"])[:8],
             16,
         ) / 0xFFFFFFFF
         start_sample = round(fraction * span)
@@ -709,7 +726,7 @@ def add_local_negatives(builder: DatasetBuilder, v3_manifest: Path) -> None:
                 "local-negative",
                 row["source_name"],
                 row["group_id"],
-                row["original_path"],
+                row["source_relpath"],
                 start_sample,
             ),
             bag_id=f"strong:{row['source_name']}:{row['group_id']}:{start_sample}",
@@ -1048,8 +1065,10 @@ redistributing audio or model artifacts. This is not a medical diagnostic datase
 
 def main() -> None:
     model_root = Path(__file__).resolve().parent
-    datasets_root = model_root.parent / "datasets"
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--datasets-root", type=Path, help="Source corpus directory. Defaults to ml/datasets."
+    )
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -1068,29 +1087,32 @@ def main() -> None:
     parser.add_argument(
         "--v3-manifest",
         type=Path,
-        default=(
-            datasets_root
-            / "esp32_trigger_dataset_fixed_v3_hard_negatives"
-            / "manifests"
-            / "manifest.csv"
-        ),
+        help="ESP32 V3 manifest. Defaults to the prepared V3 dataset under --datasets-root.",
     )
     parser.add_argument(
         "--icsd-root",
         type=Path,
-        default=datasets_root / "ICSD" / "data",
+        help="ICSD data directory. Defaults to ICSD/data under --datasets-root.",
     )
     args = parser.parse_args()
+    datasets_root = args.datasets_root or DEFAULT_DATASETS_ROOT
+    v3_manifest = args.v3_manifest or (
+        datasets_root / "esp32_trigger_dataset_fixed_v3_hard_negatives/manifests/manifest.csv"
+    )
     if args.output_root.exists() and any(args.output_root.iterdir()):
         raise FileExistsError(
             f"{args.output_root} is not empty; use a new path for a reproducible build"
         )
+    donate_manifest = args.prepared_v1_root / "manifest.csv"
+    if not donate_manifest.is_file():
+        raise FileNotFoundError(donate_manifest)
     args.output_root.mkdir(parents=True, exist_ok=True)
     builder = DatasetBuilder(args.output_root)
+    add_local_negatives(builder, v3_manifest, args.datasets_root)
     add_donate(builder, args.prepared_v1_root)
-    icsd_strong_hashes = add_icsd_strong(builder, args.icsd_root)
-    add_icsd_weak(builder, args.icsd_root, icsd_strong_hashes)
-    add_local_negatives(builder, args.v3_manifest)
+    icsd_root = args.icsd_root or datasets_root / "ICSD" / "data"
+    icsd_strong_hashes = add_icsd_strong(builder, icsd_root)
+    add_icsd_weak(builder, icsd_root, icsd_strong_hashes)
     add_external_catalog(builder, "vocalsound", datasets_root / "vocalsound_source")
     add_external_catalog(
         builder,
