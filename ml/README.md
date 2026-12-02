@@ -4,6 +4,16 @@ The repository includes the exports used by the firmware and the receiver. Use t
 
 Use Python 3.11 in a virtual environment for local dataset preparation. The notebooks use `MyDrive/cry-monitor` as their example workspace. Set the Drive paths in each notebook to match where you keep the inputs.
 
+## Microphone recordings
+
+The training runs used recordings made with the ESP32 microphone. Follow the [rerecording guide](../system/sensor-node/prototypes/audio-dataset-rerecord/README.md#run-the-host-script) to play the source WAVs through a speaker and capture them. The script preserves the class folders and appends `_rerecorded` to each filename. The output paths below are relative to `ml/datasets`.
+
+| Audio to play | Output folder |
+| --- | --- |
+| Cleaned Donate-a-Cry class folders | `donateacry-corpus-rerecorded-mic/donateacry_corpus_cleaned_and_updated_data` |
+| ESC-50 and UrbanSound8K clips from the [normalized dataset](esp32_trigger_model/prepare_flat_dataset.py), using `--label non_cry` | `esp32_trigger_dataset_rerecorded_mic_noncry_random_run` |
+| InfantCry-DBL Tier 1 class folders used by the cry-type classifier | `infantcry-dbl-tier1-rerecorded-mic` |
+
 ## ESP32 trigger
 
 Use the [ESP32 cry detection notebook](esp32_trigger_model/train_trigger.ipynb) on a Colab GPU runtime with Python 3.12. Set the path to the source audio, then run the cells in order. The notebook builds the grouped V2 dataset, trains V2, mines hard negatives, and fine-tunes V3 from the V2 checkpoint. It saves the V3 manifest, int8 TFLite model, and firmware header in the run folder. [Colab runtime versions](https://research.google.com/colaboratory/runtime-version-faq.html).
@@ -12,15 +22,18 @@ To train from the command line, install `requirements.txt` from `ml/esp32_trigge
 
 ## Receiver detector
 
-The [receiver cry detection notebook](raspberry_detection_model/colab/train_detector.ipynb) trains and exports EfficientAT Binary V2. From `ml/raspberry_detection_model`, install `requirements-colab.txt` and prepare the uploads.
+The [receiver cry detection notebook](raspberry_detection_model/colab/train_detector.ipynb) trains and exports EfficientAT Binary V2. Place ICSD, ESC-50, UrbanSound8K, the cleaned Donate-a-Cry originals and the microphone recordings under `ml/datasets`. From `ml/raspberry_detection_model`, install `requirements-colab.txt` and run the following commands with the manifest exported by the ESP32 V3 notebook.
 
 ```sh
+python ../raspberry_classification_model/prepare_yamnet_e1_dataset.py --donate-only --output-root generated/donateacry
 python download_hard_negative_sources.py
-python prepare_binary_dataset_v2.py --v3-manifest /path/to/dataset_manifest.csv
+python prepare_binary_dataset_v2.py --prepared-v1-root generated/donateacry --v3-manifest /path/to/dataset_manifest.csv
 python build_colab_uploads_v2.py
 ```
 
-The dataset builder uses the ESP32 V3 manifest and its original audio files. It also uses the Donate-a-Cry inputs from `../raspberry_classification_model/prepare_yamnet_e1_dataset.py`. Use `prepare_binary_dataset_v2.py --help` to set input paths. Copy the two ZIP files and `upload_manifest_v2.json` from `uploads/` to the notebook's Drive upload folder.
+The first command creates the Donate-a-Cry manifest and its five-second audio clips. For a corpus stored elsewhere, pass `--datasets-root` to the download and detector preparation commands and use `--donate-root` and `--donate-rerecorded-root` for the first command. Keep the folder layout recorded in the V3 manifest.
+
+New builds select and crop local negatives using corpus-relative filenames. With the thesis inputs, this yields 43,677 examples. The bundled detector was trained on 43,672. To package that exact training set from a saved copy, run `python build_colab_uploads_v2.py --dataset-root /path/to/prepared/raspberry_binary_v2`. Copy the two ZIP files and `upload_manifest_v2.json` from `uploads/` to the notebook’s Drive upload folder.
 
 ## Cry-type classifier
 

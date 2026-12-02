@@ -1,8 +1,26 @@
-# Repeat the ten-minute power comparison
+# INA219 power monitor
 
 Measure the ESP32-S3 using an INA219 in series with its 5 V supply. Read the INA219 from a separately powered ESP32-WROOM-32. Its default I²C wiring is GPIO21 for SDA and GPIO22 for SCL, with address 0x40 and a 0.1 Ω shunt. Use a common ground and a single power path through the shunt for the S3.
 
-From the repository root, build the instrument with `system/sensor-node/scripts/pio-app.sh ina219-power-monitor run -e esp32-wroom-32`. Build `audio-ml-v3-live-trigger-wifi` for the always-on S3 and `audio-ml-v3-low-power-trigger-wifi` for the low-power S3. Install Python 3.10 or later and pyserial on a macOS playback host with `afplay`.
+## Build and upload
+
+[Prepare the build tools](../README.md#prepare-to-build) and run from `system/sensor-node`.
+
+```sh
+./scripts/pio-app.sh ina219-power-monitor run -e esp32-wroom-32
+```
+
+The build output is in `prototypes/ina219-power-monitor/.pio/build/esp32-wroom-32`. Use a WROOM-32 uploader verified for the board's partition layout and set it to preserve NVS. The repo's verified uploader supports ESP32-S3 builds.
+
+## Serial and expected output
+
+Connect the WROOM-32 with a USB data cable. Use `pio device list` to find its port and set `WROOM_PORT` to that value.
+
+```sh
+pio device monitor --port "$WROOM_PORT" --baud 115200 --rts 0 --dtr 0
+```
+
+Look for `PMON,READY` once the monitor initializes. It reports current, voltage, charge, and energy during a measurement. Close the serial monitor before starting the playback runner so it can use the port.
 
 ## Set local values
 
@@ -15,6 +33,8 @@ From the repository root, build the instrument with `system/sensor-node/scripts/
 The INA219 monitor reports over USB serial. The two ESP32-S3 variants use the [sensor setup portal](../../README.md#enroll-the-sensor). Enter the 2.4 GHz Wi-Fi name, password, and one-use receiver pairing code there when enrolling a fresh S3.
 
 ## Prepare and run the comparison
+
+Build the [always-on V3 firmware](../audio-ml-v3-live-trigger-wifi/README.md) and the [low-power V3 firmware](../audio-ml-v3-low-power-trigger-wifi/README.md) for the S3. Install Python 3.10 or later and pyserial on a macOS playback host with `afplay`. Run the commands below from the repository root.
 
 Prepare the schedule once. Supply 16 kHz mono PCM16 WAV files in a normalized dataset with at least six matching `cry/donateacry_*.wav` files and five eligible WAVs under `non_cry/`. Keep the generated schedule and measurements outside the repository.
 

@@ -1,12 +1,12 @@
 # Cry Monitor
 
-The ESP32-S3 listens for possible cries. A Linux computer confirms and classifies them, then sends episode events to Home Assistant over MQTT.
+The ESP32-S3 sensor listens for possible cries and sends short recordings to a Linux server. The server confirms and classifies cries, then sends episode events to Home Assistant for phone alerts.
 
 ## Set up the system
 
-Use a 64-bit Linux computer and an ESP32-S3 with 16 MB flash and octal PSRAM. The sensor needs a 3.3 V I²S microphone, an active-low sound comparator and 2.4 GHz Wi-Fi on the same network as the Linux computer. The setup examples use Ubuntu commands.
+You’ll need a server running 64-bit Linux and an ESP32-S3 with 16 MB flash and octal PSRAM. Connect a 3.3 V I²S microphone and an active-low sound comparator to the sensor. The sensor uses 2.4 GHz Wi-Fi on the same local network as the server.
 
-1. [Start the receiver and Home Assistant on Linux](system/automation/deployment/README.md).
+1. [Start Cry Monitor and Home Assistant on the server](system/automation/deployment/README.md).
 2. [Wire and flash the ESP32-S3](system/sensor-node/README.md).
 3. [Choose Wi-Fi and pair the ESP32 in its setup portal](system/sensor-node/README.md#enroll-the-sensor).
 4. [Connect Home Assistant to MQTT and set up phone alerts](system/automation/deployment/README.md#configure-home-assistant).
@@ -20,7 +20,7 @@ Use a 64-bit Linux computer and an ESP32-S3 with 16 MB flash and octal PSRAM. Th
 
 ## Local checks
 
-Run these commands from the repository root. Install the Python dependencies for each component in its own environment. The trigger tests use pytest. The receiver graph-parity tests also use onnx.
+Run these commands from the repository root. Install the Python dependencies for each component in its own environment. The trigger tests use `pytest`. The receiver tests use `onnx` for graph parity and `scipy` for dataset preparation.
 
 ```sh
 (cd ml/esp32_trigger_model && python -m pytest -q tests)
